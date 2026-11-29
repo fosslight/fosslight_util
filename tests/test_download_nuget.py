@@ -141,3 +141,34 @@ def test_download_git_at_commit_checks_out_that_commit(tmp_path):
     assert success is True, msg
     assert repo_url == str(origin)
     assert (target / "README").read_text() == "first"
+
+
+def test_download_git_at_commit_rejects_nonempty_destination(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "init", str(origin)], check=True)
+    readme = origin / "README"
+    readme.write_text("src")
+    subprocess.run(["git", "-C", str(origin), "add", "README"], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(origin),
+            "-c", "user.email=test@example.com",
+            "-c", "user.name=test",
+            "-c", "commit.gpgsign=false",
+            "commit", "-m", "first",
+        ],
+        check=True,
+    )
+    sha = subprocess.check_output(
+        ["git", "-C", str(origin), "rev-parse", "HEAD"], text=True
+    ).strip()
+    target = tmp_path / "occupied"
+    target.mkdir()
+    kept = target / "keep.txt"
+    kept.write_text("mine")
+    success, msg, _repo = download_git_at_commit(str(origin), sha, str(target))
+    assert success is False
+    assert "not an empty directory" in msg
+    assert kept.read_text() == "mine"
+    assert not (target / ".git").exists()

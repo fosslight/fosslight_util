@@ -1526,6 +1526,15 @@ def _run_git(args, env):
     return True, ""
 
 
+def _destination_not_empty(path):
+    """True when git clone would reject this path as a destination."""
+    if os.path.isfile(path):
+        return True
+    if not os.path.isdir(path):
+        return False
+    return any(Path(path).iterdir())
+
+
 def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
     """Fetch one commit and check it out. git clone --branch accepts only a branch or tag.
 
@@ -1535,6 +1544,11 @@ def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
     commit = (commit or "").strip()
     if not repo_url or not commit:
         return False, "NuGet repository url or commit is empty", repo_url
+    if _destination_not_empty(target_dir):
+        return False, (
+            f"fatal: destination path '{target_dir}' already exists "
+            "and is not an empty directory."
+        ), repo_url
     env = _git_batch_env()
     Path(target_dir).mkdir(parents=True, exist_ok=True)
     git = ["git", "-c", "credential.helper=", "-c", "credential.helper=!", "-C", target_dir]
@@ -1552,7 +1566,13 @@ def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
     )
     if not ok:
         return False, err, repo_url
-    ok, err = _run_git(git + ["checkout", "--force", "--detach", "FETCH_HEAD"], env)
+    # Same guard as git clone: deadline while the process runs, then the working tree size.
+    ok, err = run_git_clone_with_size_guard(
+        git + ["checkout", "--force", "--detach", "FETCH_HEAD"],
+        env,
+        target_dir,
+        size_limit_gb=size_limit_gb,
+    )
     if not ok:
         return False, err, repo_url
     return True, "", repo_url
