@@ -55,4 +55,5 @@ PKG_PATTERN = {
     "go": r'https?:\/\/pkg.go.dev\/([^\@]+)\@?v?([^\/]*)',
     "cargo": r'https?:\/\/crates\.io\/crates\/([^\/]+)\/?([^\/]*)',
     "packagist": r'https?:\/\/packagist\.org\/packages\/([^\/]+\/[^\/#?]+)(?:\/([^\/#?]+))?(?:\#v?([^\/#?]*))?',
+    "nuget": r'https?:\/\/(?:www\.)?nuget\.org\/packages\/([^\/?#]+)(?:\/([^\/?#]+))?',
 }

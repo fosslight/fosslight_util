@@ -19,6 +19,7 @@ from pathlib import Path
 from fosslight_util._get_downloadable_url import (
     download_version_attempts,
     get_downloadable_url,
+    resolve_nuget_source,
 )
 from fosslight_util.help import print_help_msg_download
 import fosslight_util.constant as constant
@@ -689,6 +690,35 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         downloaded_link = ""
                         size_limit_blocked = False
 
+                    # NuGet publishes a binary nupkg. Clone the nuspec repository commit,
+                    # and report the NuGet version that was read.
+                    nuget = resolve_nuget_source(
+                        attempt_link, attempt_checkout, allow_latest=allow_latest
+                    )
+                    if nuget is not None:
+                        _raise_if_download_timed_out()
+                        oss_name = nuget.get("oss_name") or ""
+                        if nuget.get("error"):
+                            success = False
+                            msg = nuget["error"]
+                            oss_version = nuget.get("version") or ""
+                        else:
+                            success, msg, repo_url = download_git_at_commit(
+                                nuget["repo_url"], nuget["commit"], target_dir,
+                                size_limit_gb=size_limit_gb,
+                            )
+                            if success:
+                                downloaded_link = repo_url
+                                oss_version = nuget["version"]
+                                clarified_from_git = ""
+                                msg = ""
+                                msg_wget = ""
+                            else:
+                                size_limit_blocked = _is_size_limit_block_message(msg)
+                        if success or size_limit_blocked:
+                            break
+                        continue
+
                     # General download: git clone → requests → system wget
                     success_git, msg, oss_name, oss_version, clarified_from_git = download_git_clone(
                         attempt_link, target_dir, attempt_checkout, tag, branch,
@@ -743,11 +773,12 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             # wget/gem may succeed after git failed; do not keep leftover git fail text
             msg = ""
         elif msg:
-            msg = f'git fail: {msg}'
             if is_rubygems:
                 msg = f'gem download: {success}'
-            elif msg_wget:
-                msg = f'{msg}, wget fail: {msg_wget}'
+            elif not msg.startswith("NuGet ") and not msg.startswith("Version "):
+                msg = f'git fail: {msg}'
+                if msg_wget:
+                    msg = f'{msg}, wget fail: {msg_wget}'
         elif msg_wget:
             msg = f'wget fail: {msg_wget}'
         if link_version_failure and not success and not size_limit_blocked and msg:
@@ -1418,21 +1449,7 @@ def download_git_repository(
 
     logger.info(f"Download git url :{git_url}, version:{refs_to_checkout}")
 
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    if platform.system() == "Windows":
-        env["GIT_ASKPASS"] = "echo"
-    else:
-        env["GIT_ASKPASS"] = "/bin/echo"
-    env["GIT_CREDENTIAL_HELPER"] = ""
-    if "GIT_CONFIG_COUNT" not in env:
-        env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "credential.helper"
-        env["GIT_CONFIG_VALUE_0"] = ""
-    if "GIT_SSH_COMMAND" not in env:
-        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
-    else:
-        env["GIT_SSH_COMMAND"] = env["GIT_SSH_COMMAND"] + " -o BatchMode=yes"
+    env = _git_batch_env()
 
     cmd = build_shallow_clone_cmd(git_url, target_dir, refs_to_checkout)
     logger.info(f"Shallow clone cmd: {' '.join(cmd)}")
@@ -1468,6 +1485,77 @@ def download_git_repository(
         else:
             msg = err2 or err
     return success, oss_version, msg
+
+
+def _normalize_git_remote(url):
+    return change_ssh_link_to_https(change_src_link_to_https((url or "").strip()))
+
+
+def _git_batch_env():
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if platform.system() == "Windows":
+        env["GIT_ASKPASS"] = "echo"
+    else:
+        env["GIT_ASKPASS"] = "/bin/echo"
+    env["GIT_CREDENTIAL_HELPER"] = ""
+    if "GIT_CONFIG_COUNT" not in env:
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "credential.helper"
+        env["GIT_CONFIG_VALUE_0"] = ""
+    if "GIT_SSH_COMMAND" not in env:
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
+    else:
+        env["GIT_SSH_COMMAND"] = env["GIT_SSH_COMMAND"] + " -o BatchMode=yes"
+    return env
+
+
+def _run_git(args, env):
+    completed = subprocess.run(
+        args,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        return False, detail or f"git failed ({completed.returncode})"
+    return True, ""
+
+
+def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
+    """Fetch one commit and check it out. git clone --branch accepts only a branch or tag.
+
+    Returns (success, message, normalized_repo_url).
+    """
+    repo_url = _normalize_git_remote(repo_url)
+    commit = (commit or "").strip()
+    if not repo_url or not commit:
+        return False, "NuGet repository url or commit is empty", repo_url
+    env = _git_batch_env()
+    Path(target_dir).mkdir(parents=True, exist_ok=True)
+    git = ["git", "-c", "credential.helper=", "-c", "credential.helper=!", "-C", target_dir]
+    ok, err = _run_git(["git", "-C", target_dir, "init"], env)
+    if not ok:
+        return False, err, repo_url
+    _run_git(git + ["remote", "remove", "origin"], env)
+    ok, err = _run_git(git + ["remote", "add", "origin", repo_url], env)
+    if not ok:
+        return False, err, repo_url
+    fetch_cmd = git + ["fetch", "--depth", "1", "origin", commit]
+    logger.info(f"Fetch commit cmd: {' '.join(fetch_cmd)}")
+    ok, err = run_git_clone_with_size_guard(
+        fetch_cmd, env, target_dir, size_limit_gb=size_limit_gb
+    )
+    if not ok:
+        return False, err, repo_url
+    ok, err = _run_git(git + ["checkout", "--force", "--detach", "FETCH_HEAD"], env)
+    if not ok:
+        return False, err, repo_url
+    return True, "", repo_url
 
 
 def download_git_clone(git_url, target_dir, checkout_to="", tag="", branch="",
