@@ -813,7 +813,13 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                         _remove_new_download_entries(
                                             target_dir, before_commit
                                         )
-                                        success_git, checkout_msg, *_rest = download_git_clone(
+                                        (
+                                            success_git,
+                                            checkout_msg,
+                                            _,
+                                            checked_out_ref,
+                                            _,
+                                        ) = download_git_clone(
                                             repo_url,
                                             target_dir,
                                             checkout_ref,
@@ -833,7 +839,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                         elif success_git:
                                             success = True
                                             downloaded_link = repo_url
-                                            oss_version = nuget["version"]
+                                            # Report the tag or branch that was checked out.
+                                            oss_version = checked_out_ref or checkout_ref
                                             clarified_from_git = ""
                                             msg = ""
                                             msg_wget = ""

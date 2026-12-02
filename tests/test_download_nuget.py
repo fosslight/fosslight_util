@@ -115,7 +115,7 @@ def test_failed_commit_retries_checkout_of_nuget_version(tmp_path, monkeypatch):
 
     def fake_clone(*args, **kwargs):
         clone_calls.append((args[2], kwargs.get("allow_default_branch_fallback")))
-        return True, "", "ignored", args[2], ""
+        return True, "", "ignored", "v8.19.2", "8.19.2-rc.1"
 
     monkeypatch.setattr("fosslight_util.download.download_git_at_commit", fail_fetch)
     monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
@@ -147,7 +147,7 @@ def test_failed_commit_retries_checkout_of_nuget_version(tmp_path, monkeypatch):
     assert success is True
     assert msg == ""
     assert oss_name == "nuget:Microsoft.IdentityModel.Abstractions"
-    assert oss_version == "8.19.2"
+    assert oss_version == "v8.19.2"
     assert clarified == "8.19.2"
     assert clone_calls == [("8.19.2", False)]
     assert not (target / ".git").exists()
