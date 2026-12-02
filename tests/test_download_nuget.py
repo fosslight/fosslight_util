@@ -4,6 +4,7 @@
 
 import logging
 import subprocess
+from pathlib import Path
 
 from fosslight_util import _get_downloadable_url as downloadable_url
 from fosslight_util.download import cli_download_and_extract, download_git_at_commit
@@ -102,6 +103,87 @@ def test_cli_reports_nuget_version_not_commit(tmp_path, monkeypatch):
     assert oss_version == "1.65.0"
     assert clarified == "1.65.0"
     assert calls == [(NUSPEC_REPO, NUSPEC_COMMIT, str(tmp_path / "out"))]
+
+
+def test_failed_commit_retries_checkout_of_nuget_version(tmp_path, monkeypatch):
+    clone_calls = []
+
+    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None):
+        Path(target_dir).mkdir(parents=True, exist_ok=True)
+        (Path(target_dir) / ".git").mkdir()
+        return False, f"upload-pack: not our ref {commit}", repo_url
+
+    def fake_clone(*args, **kwargs):
+        clone_calls.append((args[2], kwargs.get("allow_default_branch_fallback")))
+        return True, "", "ignored", "v8.19.2", "8.19.2-rc.1"
+
+    monkeypatch.setattr("fosslight_util.download.download_git_at_commit", fail_fetch)
+    monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
+    monkeypatch.setattr(
+        "fosslight_util.download.download_wget",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("wget")),
+    )
+    monkeypatch.setattr(
+        "fosslight_util.download.resolve_nuget_source",
+        lambda link, checkout_version="", allow_latest=True: {
+            "oss_name": "nuget:Microsoft.IdentityModel.Abstractions",
+            "version": "8.19.2",
+            "repo_url": "https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet",
+            "commit": "25d90ed3f48854036d444541a049089ccd198707",
+            "error": "",
+        },
+    )
+    monkeypatch.setattr(
+        "fosslight_util.download.init_log",
+        lambda *args, **kwargs: (logging.getLogger("nuget-test"), None),
+    )
+    target = tmp_path / "out"
+    success, msg, oss_name, oss_version, clarified = cli_download_and_extract(
+        "https://www.nuget.org/packages/Microsoft.IdentityModel.Abstractions/8.19.2",
+        str(target),
+        str(tmp_path / "log"),
+        called_cli=False,
+    )
+    assert success is True
+    assert msg == ""
+    assert oss_name == "nuget:Microsoft.IdentityModel.Abstractions"
+    assert oss_version == "v8.19.2"
+    assert clarified == "8.19.2"
+    assert clone_calls == [("8.19.2", False)]
+    assert not (target / ".git").exists()
+
+
+def test_size_limit_does_not_retry_nuget_version(tmp_path, monkeypatch):
+    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None):
+        return False, "Download aborted: temporary directory size exceeded limit (1 GB) during fetch", repo_url
+
+    monkeypatch.setattr("fosslight_util.download.download_git_at_commit", fail_fetch)
+    monkeypatch.setattr(
+        "fosslight_util.download.download_git_clone",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("git clone")),
+    )
+    monkeypatch.setattr(
+        "fosslight_util.download.resolve_nuget_source",
+        lambda link, checkout_version="", allow_latest=True: {
+            "oss_name": "nuget:Azure.Core",
+            "version": "1.44.1",
+            "repo_url": NUSPEC_REPO,
+            "commit": NUSPEC_COMMIT,
+            "error": "",
+        },
+    )
+    monkeypatch.setattr(
+        "fosslight_util.download.init_log",
+        lambda *args, **kwargs: (logging.getLogger("nuget-test"), None),
+    )
+    success, msg, _name, _version, _clarified = cli_download_and_extract(
+        "https://www.nuget.org/packages/Azure.Core/1.44.1",
+        str(tmp_path / "out"),
+        str(tmp_path / "log"),
+        called_cli=False,
+    )
+    assert success is False
+    assert "size exceeded" in msg
 
 
 def test_download_git_at_commit_checks_out_that_commit(tmp_path):
