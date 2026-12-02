@@ -388,6 +388,115 @@ def _go_proxy_escape(module_path):
     return "".join(escaped)
 
 
+def _nuget_id(package_id):
+    return (package_id or "").strip().lower()
+
+
+def _nuget_versions(package_id):
+    url = f"https://api.nuget.org/v3-flatcontainer/{_nuget_id(package_id)}/index.json"
+    response = requests.get(url, timeout=10)
+    if response.status_code != 200:
+        return []
+    versions = response.json().get("versions", [])
+    return [version for version in versions if isinstance(version, str) and version]
+
+
+def _nuget_latest_version(versions):
+    """Latest stable version. A hyphen marks a prerelease in NuGet versions."""
+    stable = [version for version in versions if "-" not in version]
+    pool = stable or list(versions)
+    return pool[-1] if pool else ""
+
+
+def _match_nuget_version(versions, requested):
+    wanted = (requested or "").strip().lower()
+    if wanted.startswith("v") and wanted[1:2].isdigit():
+        wanted = wanted[1:]
+    for version in versions:
+        if version.lower() == wanted:
+            return version
+    return ""
+
+
+def _nuget_repository(package_id, version):
+    package = _nuget_id(package_id)
+    ver = (version or "").strip().lower()
+    url = f"https://api.nuget.org/v3-flatcontainer/{package}/{ver}/{package}.nuspec"
+    response = requests.get(url, timeout=10)
+    if response.status_code != 200:
+        return "", ""
+    try:
+        root = ET.fromstring(response.content)
+    except ET.ParseError:
+        return "", ""
+    repository = root.find(".//{*}repository")
+    if repository is None:
+        return "", ""
+    return (repository.get("url") or "").strip(), (repository.get("commit") or "").strip()
+
+
+def resolve_nuget_source(link, checkout_version="", allow_latest=True):
+    """Resolve a nuget.org package page to its git repository commit.
+
+    Returns None when link is not a NuGet package page. Otherwise a dict with
+    oss_name, version (the NuGet version that was read), repo_url, commit, and
+    error. error is empty when url and commit were both found.
+    """
+    match = re.match(constant.PKG_PATTERN["nuget"], (link or "").strip())
+    if not match:
+        return None
+    package_id = match.group(1)
+    oss_name = f"nuget:{package_id}"
+    requested = (match.group(2) or "").strip() or (checkout_version or "").strip()
+    versions = _nuget_versions(package_id)
+    if not versions:
+        return {
+            "oss_name": oss_name,
+            "version": requested,
+            "repo_url": "",
+            "commit": "",
+            "error": f"NuGet package not found: {package_id}",
+        }
+    chosen = _match_nuget_version(versions, requested) if requested else ""
+    if requested and not chosen:
+        if allow_latest:
+            chosen = _nuget_latest_version(versions)
+            logger.info(
+                f"Version {requested} not found for {oss_name}; using {chosen}"
+            )
+        else:
+            return {
+                "oss_name": oss_name,
+                "version": requested,
+                "repo_url": "",
+                "commit": "",
+                "error": f"Version {requested} not found for {oss_name}",
+            }
+    if not chosen:
+        chosen = _nuget_latest_version(versions)
+        if chosen:
+            logger.info(f"Using latest version {chosen} for {oss_name}")
+    if not chosen:
+        return {
+            "oss_name": oss_name,
+            "version": "",
+            "repo_url": "",
+            "commit": "",
+            "error": f"NuGet version is missing: {package_id}",
+        }
+    repo_url, commit = _nuget_repository(package_id, chosen)
+    error = ""
+    if not repo_url or not commit:
+        error = f"NuGet package {package_id} {chosen} has no repository url or commit"
+    return {
+        "oss_name": oss_name,
+        "version": chosen,
+        "repo_url": repo_url,
+        "commit": commit,
+        "error": error,
+    }
+
+
 def split_pkg_link_version(link):
     """Return (url without version, version) for a recognized package URL.
 
@@ -443,6 +552,11 @@ def split_pkg_link_version(link):
             if not version:
                 return text, ""
             return f"https://packagist.org/packages/{match.group(1)}", version
+        if key == "nuget":
+            version = (match.group(2) or "").strip()
+            if not version:
+                return text, ""
+            return f"https://www.nuget.org/packages/{match.group(1)}", version
     return text, ""
 
 
@@ -502,6 +616,9 @@ def extract_name_version_from_link(link, checkout_version, allow_latest=True):
     if not matched:
         for key, value in constant.PKG_PATTERN.items():
             if key in ["maven_repo1", "maven_google"]:
+                continue
+            if key == "nuget":
+                # NuGet source is the nuspec repository commit, resolved in resolve_nuget_source.
                 continue
             p = re.compile(value)
             match = p.match(link)

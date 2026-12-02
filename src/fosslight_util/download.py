@@ -19,6 +19,7 @@ from pathlib import Path
 from fosslight_util._get_downloadable_url import (
     download_version_attempts,
     get_downloadable_url,
+    resolve_nuget_source,
 )
 from fosslight_util.help import print_help_msg_download
 import fosslight_util.constant as constant
@@ -544,13 +545,75 @@ def parse_chromium_gitiles_path(url: str):
     return repo_url, archive_url, checkout_ref, _gitiles_ref_kind(revision)
 
 
+def _iter_whitelist_items(whitelist):
+    """Yield repository URLs from a list or a comma-separated string."""
+    if not whitelist:
+        return
+    items = [whitelist] if isinstance(whitelist, str) else list(whitelist)
+    for item in items:
+        if item is None:
+            continue
+        for piece in str(item).split(","):
+            piece = piece.strip()
+            if piece:
+                yield piece
+
+
+def _git_repo_key(url: str) -> str:
+    """Identity of a git repository, ignoring clone-URL spelling.
+
+    ``https``, ``ssh``, and ``git@host:path`` forms of the same GitHub
+    repository share one key. A ``.git`` suffix, credentials, and a trailing
+    slash do not change the key. GitHub keys use owner/repo only.
+    """
+    text = (url or "").strip()
+    if not text:
+        return ""
+    text = change_ssh_link_to_https(text)
+    scp = re.match(r"^git@([^:]+):(.+)$", text)
+    if scp:
+        text = f"https://{scp.group(1)}/{scp.group(2).lstrip('/')}"
+    if text.startswith("git://"):
+        text = "https://" + text[len("git://"):]
+    if text.startswith("ssh://"):
+        text = "https://" + text[len("ssh://"):]
+    parsed = urllib.parse.urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = urllib.parse.unquote(parsed.path or "").strip("/")
+    if path.endswith(".git"):
+        path = path[:-4].strip("/")
+    parts = [part for part in path.split("/") if part]
+    if host == "github.com" and len(parts) >= 2:
+        parts = parts[:2]
+    if not host or not parts:
+        return ""
+    return host + "/" + "/".join(part.lower() for part in parts)
+
+
+def _whitelist_skip_message(url: str, whitelist) -> str:
+    """Message when url's repository is listed. Empty when it is not."""
+    key = _git_repo_key(url)
+    if not key:
+        return ""
+    for item in _iter_whitelist_items(whitelist):
+        if _git_repo_key(item) == key:
+            return (
+                "Skipped because the repository is included in the whitelist: "
+                f"{item.strip()}"
+            )
+    return ""
+
+
 def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_to: str = "",
                              compressed_only: bool = False, ssh_key: str = "",
                              id: str = "", git_token: str = "",
                              called_cli: bool = True,
                              output: bool = False,
                              size_limit_gb: Optional[float] = None,
-                             timeout: int = SIGNAL_TIMEOUT
+                             timeout: int = SIGNAL_TIMEOUT,
+                             whitelist=None
                              ) -> Tuple[bool, str, str, str, str]:
     global logger
 
@@ -562,6 +625,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
     clarified_from_git = ""
     downloaded_link = ""
     size_limit_blocked = False
+    whitelist_skipped = False
     log_file_name = "fosslight_download_" + \
         datetime.now().strftime('%Y%m%d_%H-%M-%S')+".txt"
     logger, log_item = init_log(os.path.join(log_dir, log_file_name))
@@ -631,7 +695,15 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                 os.remove(downloaded_file)
                         except OSError:
                             pass
+                skip_msg = ""
                 if not archive_ok and not size_limit_blocked:
+                    skip_msg = _whitelist_skip_message(repo_url, whitelist)
+                if skip_msg:
+                    success = False
+                    msg = skip_msg
+                    whitelist_skipped = True
+                    logger.info(msg)
+                elif not archive_ok and not size_limit_blocked:
                     logger.info(
                         "Chromium Gitiles subdirectory archive failed; "
                         "cloning repository: %s",
@@ -689,7 +761,57 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         downloaded_link = ""
                         size_limit_blocked = False
 
-                    # General download: git clone → requests → system wget
+                    # NuGet publishes a binary nupkg. Clone the nuspec repository commit,
+                    # and report the NuGet version that was read.
+                    nuget = resolve_nuget_source(
+                        attempt_link, attempt_checkout, allow_latest=allow_latest
+                    )
+                    if nuget is not None:
+                        _raise_if_download_timed_out()
+                        oss_name = nuget.get("oss_name") or ""
+                        if nuget.get("error"):
+                            success = False
+                            msg = nuget["error"]
+                            oss_version = nuget.get("version") or ""
+                        else:
+                            skip_msg = _whitelist_skip_message(
+                                nuget["repo_url"], whitelist
+                            )
+                            if skip_msg:
+                                success = False
+                                msg = skip_msg
+                                oss_version = nuget.get("version") or ""
+                                whitelist_skipped = True
+                                logger.info(msg)
+                            else:
+                                success, msg, repo_url = download_git_at_commit(
+                                    nuget["repo_url"], nuget["commit"], target_dir,
+                                    size_limit_gb=size_limit_gb,
+                                )
+                                if success:
+                                    downloaded_link = repo_url
+                                    oss_version = nuget["version"]
+                                    clarified_from_git = ""
+                                    msg = ""
+                                    msg_wget = ""
+                                else:
+                                    size_limit_blocked = _is_size_limit_block_message(msg)
+                        if success or size_limit_blocked or whitelist_skipped:
+                            break
+                        continue
+
+                    # General download: git clone → requests → system wget.
+                    # A whitelisted repository is not cloned and not fetched by wget.
+                    skip_msg = _whitelist_skip_message(attempt_link, whitelist)
+                    if skip_msg:
+                        success = False
+                        msg = skip_msg
+                        oss_name = get_github_ossname(
+                            change_ssh_link_to_https(change_src_link_to_https(attempt_link))
+                        )
+                        whitelist_skipped = True
+                        logger.info(msg)
+                        break
                     success_git, msg, oss_name, oss_version, clarified_from_git = download_git_clone(
                         attempt_link, target_dir, attempt_checkout, tag, branch,
                         ssh_key, id, git_token, called_cli, size_limit_gb=size_limit_gb)
@@ -736,21 +858,28 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                             downloaded_link = link
                     if success or size_limit_blocked:
                         break
-        if size_limit_blocked:
-            # Keep a clear size-limit message for callers/UI (do not wrap as git/wget fail)
+        if size_limit_blocked or whitelist_skipped:
+            # Keep a clear size-limit or whitelist message (do not wrap as git/wget fail)
             pass
         elif success:
             # wget/gem may succeed after git failed; do not keep leftover git fail text
             msg = ""
         elif msg:
-            msg = f'git fail: {msg}'
             if is_rubygems:
                 msg = f'gem download: {success}'
-            elif msg_wget:
-                msg = f'{msg}, wget fail: {msg_wget}'
+            elif not msg.startswith("NuGet ") and not msg.startswith("Version "):
+                msg = f'git fail: {msg}'
+                if msg_wget:
+                    msg = f'{msg}, wget fail: {msg_wget}'
         elif msg_wget:
             msg = f'wget fail: {msg_wget}'
-        if link_version_failure and not success and not size_limit_blocked and msg:
+        if (
+            link_version_failure
+            and not success
+            and not size_limit_blocked
+            and not whitelist_skipped
+            and msg
+        ):
             msg = f"link version failed ({link_version_failure}); {msg}"
 
     except Exception as error:
@@ -1422,21 +1551,7 @@ def download_git_repository(
 
     logger.info(f"Download git url :{git_url}, version:{refs_to_checkout}")
 
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    if platform.system() == "Windows":
-        env["GIT_ASKPASS"] = "echo"
-    else:
-        env["GIT_ASKPASS"] = "/bin/echo"
-    env["GIT_CREDENTIAL_HELPER"] = ""
-    if "GIT_CONFIG_COUNT" not in env:
-        env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "credential.helper"
-        env["GIT_CONFIG_VALUE_0"] = ""
-    if "GIT_SSH_COMMAND" not in env:
-        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
-    else:
-        env["GIT_SSH_COMMAND"] = env["GIT_SSH_COMMAND"] + " -o BatchMode=yes"
+    env = _git_batch_env()
 
     cmd = build_shallow_clone_cmd(git_url, target_dir, refs_to_checkout)
     logger.info(f"Shallow clone cmd: {' '.join(cmd)}")
@@ -1472,6 +1587,97 @@ def download_git_repository(
         else:
             msg = err2 or err
     return success, oss_version, msg
+
+
+def _normalize_git_remote(url):
+    return change_ssh_link_to_https(change_src_link_to_https((url or "").strip()))
+
+
+def _git_batch_env():
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if platform.system() == "Windows":
+        env["GIT_ASKPASS"] = "echo"
+    else:
+        env["GIT_ASKPASS"] = "/bin/echo"
+    env["GIT_CREDENTIAL_HELPER"] = ""
+    if "GIT_CONFIG_COUNT" not in env:
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "credential.helper"
+        env["GIT_CONFIG_VALUE_0"] = ""
+    if "GIT_SSH_COMMAND" not in env:
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=no"
+    else:
+        env["GIT_SSH_COMMAND"] = env["GIT_SSH_COMMAND"] + " -o BatchMode=yes"
+    return env
+
+
+def _run_git(args, env):
+    completed = subprocess.run(
+        args,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        return False, detail or f"git failed ({completed.returncode})"
+    return True, ""
+
+
+def _destination_not_empty(path):
+    """True when git clone would reject this path as a destination."""
+    if os.path.isfile(path):
+        return True
+    if not os.path.isdir(path):
+        return False
+    return any(Path(path).iterdir())
+
+
+def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
+    """Fetch one commit and check it out. git clone --branch accepts only a branch or tag.
+
+    Returns (success, message, normalized_repo_url).
+    """
+    repo_url = _normalize_git_remote(repo_url)
+    commit = (commit or "").strip()
+    if not repo_url or not commit:
+        return False, "NuGet repository url or commit is empty", repo_url
+    if _destination_not_empty(target_dir):
+        return False, (
+            f"fatal: destination path '{target_dir}' already exists "
+            "and is not an empty directory."
+        ), repo_url
+    env = _git_batch_env()
+    Path(target_dir).mkdir(parents=True, exist_ok=True)
+    git = ["git", "-c", "credential.helper=", "-c", "credential.helper=!", "-C", target_dir]
+    ok, err = _run_git(["git", "-C", target_dir, "init"], env)
+    if not ok:
+        return False, err, repo_url
+    _run_git(git + ["remote", "remove", "origin"], env)
+    ok, err = _run_git(git + ["remote", "add", "origin", repo_url], env)
+    if not ok:
+        return False, err, repo_url
+    fetch_cmd = git + ["fetch", "--depth", "1", "origin", commit]
+    logger.info(f"Fetch commit cmd: {' '.join(fetch_cmd)}")
+    ok, err = run_git_clone_with_size_guard(
+        fetch_cmd, env, target_dir, size_limit_gb=size_limit_gb
+    )
+    if not ok:
+        return False, err, repo_url
+    # Same guard as git clone: deadline while the process runs, then the working tree size.
+    ok, err = run_git_clone_with_size_guard(
+        git + ["checkout", "--force", "--detach", "FETCH_HEAD"],
+        env,
+        target_dir,
+        size_limit_gb=size_limit_gb,
+    )
+    if not ok:
+        return False, err, repo_url
+    return True, "", repo_url
 
 
 def download_git_clone(git_url, target_dir, checkout_to="", tag="", branch="",
@@ -2277,6 +2483,9 @@ def main():
                         type=float, dest='size_limit', default=None)
     parser.add_argument('--timeout', help='Overall download timeout in seconds (0 for unlimited)',
                         type=int, dest='timeout', default=SIGNAL_TIMEOUT)
+    parser.add_argument('--whitelist',
+                        help='Git repository URL to skip without downloading. Repeat for each repository.',
+                        action='append', dest='whitelist', default=None)
 
     src_link = ""
     target_dir = os.getcwd()
@@ -2313,7 +2522,8 @@ def main():
     else:
         cli_download_and_extract(src_link, target_dir, log_dir, checkout_to,
                                  compressed_only, "", "", "", False,
-                                 output, size_limit_gb=size_limit_gb, timeout=args.timeout)
+                                 output, size_limit_gb=size_limit_gb, timeout=args.timeout,
+                                 whitelist=args.whitelist)
 
 
 if __name__ == '__main__':
