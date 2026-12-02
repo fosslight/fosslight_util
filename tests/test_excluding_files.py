@@ -4,6 +4,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from fosslight_util.exclude import excluding_files
 
 
@@ -14,30 +16,18 @@ def _tree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_trailing_slash_wildcard_excludes_matching_directory(tmp_path):
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        ("build*/", ["build_out/a.c"]),
+        ("build*/*", ["build_out/a.c"]),
+        ("build*", ["build_out/a.c", "build_report.c"]),
+        ("build_out/", ["build_out/a.c"]),
+        ("build_out//", ["build_out/a.c"]),
+        ("build*//", ["build_out/a.c"]),
+        ("build*//*", ["build_out/a.c"]),
+    ],
+)
+def test_excluding_files_keeps_wildcard_when_stripping_slash(tmp_path, pattern, expected):
     root = _tree(tmp_path)
-    assert excluding_files(["build*/"], str(root)) == ["build_out/a.c"]
-
-
-def test_trailing_slash_star_wildcard_excludes_matching_directory(tmp_path):
-    root = _tree(tmp_path)
-    assert excluding_files(["build*/*"], str(root)) == ["build_out/a.c"]
-
-
-def test_unslashed_wildcard_also_matches_files(tmp_path):
-    root = _tree(tmp_path)
-    assert excluding_files(["build*"], str(root)) == [
-        "build_out/a.c",
-        "build_report.c",
-    ]
-
-
-def test_exact_directory_slash_still_excludes_contents(tmp_path):
-    root = _tree(tmp_path)
-    assert excluding_files(["build_out/"], str(root)) == ["build_out/a.c"]
-
-
-def test_repeated_trailing_separators_preserve_directory_patterns(tmp_path):
-    root = _tree(tmp_path)
-    for pattern in ["build_out//", "build*//", "build*//*"]:
-        assert excluding_files([pattern], str(root)) == ["build_out/a.c"]
+    assert excluding_files([pattern], str(root)) == expected
