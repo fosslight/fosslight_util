@@ -761,8 +761,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         downloaded_link = ""
                         size_limit_blocked = False
 
-                    # NuGet publishes a binary nupkg. Clone the nuspec repository commit,
-                    # and report the NuGet version that was read.
+                    # NuGet publishes a binary nupkg. Clone the nuspec repository commit.
+                    # If that checkout fails, checkout the NuGet version on the same repo.
                     nuget = resolve_nuget_source(
                         attempt_link, attempt_checkout, allow_latest=allow_latest
                     )
@@ -784,6 +784,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                 whitelist_skipped = True
                                 logger.info(msg)
                             else:
+                                before_commit = _download_dir_entries(target_dir)
                                 success, msg, repo_url = download_git_at_commit(
                                     nuget["repo_url"], nuget["commit"], target_dir,
                                     size_limit_gb=size_limit_gb,
@@ -796,6 +797,56 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                     msg_wget = ""
                                 else:
                                     size_limit_blocked = _is_size_limit_block_message(msg)
+                                    checkout_ref = (nuget.get("version") or "").strip()
+                                    # A pre-filled directory was refused before init. Do not delete it.
+                                    if (
+                                        not size_limit_blocked
+                                        and checkout_ref
+                                        and "not an empty directory" not in (msg or "")
+                                    ):
+                                        logger.info(
+                                            "NuGet commit checkout failed; "
+                                            "retry checkout %s. %s",
+                                            checkout_ref,
+                                            msg,
+                                        )
+                                        _remove_new_download_entries(
+                                            target_dir, before_commit
+                                        )
+                                        success_git, checkout_msg, *_rest = download_git_clone(
+                                            repo_url,
+                                            target_dir,
+                                            checkout_ref,
+                                            "",
+                                            "",
+                                            ssh_key,
+                                            id,
+                                            git_token,
+                                            called_cli,
+                                            size_limit_gb=size_limit_gb,
+                                            allow_default_branch_fallback=False,
+                                        )
+                                        if _is_size_limit_block_message(checkout_msg):
+                                            size_limit_blocked = True
+                                            success = False
+                                            msg = checkout_msg
+                                        elif success_git:
+                                            success = True
+                                            downloaded_link = repo_url
+                                            oss_version = nuget["version"]
+                                            clarified_from_git = ""
+                                            msg = ""
+                                            msg_wget = ""
+                                        else:
+                                            success = False
+                                            _remove_new_download_entries(
+                                                target_dir, before_commit
+                                            )
+                                            if checkout_msg:
+                                                msg = (
+                                                    f"{msg}; checkout {checkout_ref} "
+                                                    f"failed: {checkout_msg}"
+                                                )
                         if success or size_limit_blocked or whitelist_skipped:
                             break
                         continue
