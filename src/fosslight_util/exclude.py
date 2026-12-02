@@ -28,11 +28,7 @@ def is_excluded_filename(file_path: str, filenames=()) -> bool:
 def excluding_files(patterns: List[str], path_to_scan: str) -> List[str]:
     excluded_paths = set()
 
-    # Normalize patterns: e.g., 'sample/', 'sample/*' -> 'sample'.
-    # A trailing slash or /* marks a directory-only pattern so 'build*/'
-    # does not also match a file named build_report.c.
-    # Replace backslash with slash. Do not use str.rstrip('/*'): that is a
-    # character set and turns 'build*/' into 'build'.
+    # rstrip('/*') is a character set and turns 'build*/' into 'build'.
     normalized_patterns = []
     directory_patterns = []
     for pattern in patterns:
@@ -47,7 +43,6 @@ def excluding_files(patterns: List[str], path_to_scan: str) -> List[str]:
             directory_patterns.append(pattern)
         else:
             normalized_patterns.append(pattern)
-    directory_and_general_patterns = directory_patterns + normalized_patterns
 
     # Traverse directories
     for root, dirs, files in os.walk(path_to_scan):
@@ -59,7 +54,7 @@ def excluding_files(patterns: List[str], path_to_scan: str) -> List[str]:
             dir_path = os.path.relpath(os.path.join(root, d), path_to_scan).replace('\\', '/')
             matched = False
 
-            for pat in directory_and_general_patterns:
+            for pat in directory_patterns + normalized_patterns:
                 # Match directory name
                 if fnmatch.fnmatch(dir_name, pat):
                     matched = True
