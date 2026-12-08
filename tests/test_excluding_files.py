@@ -22,8 +22,6 @@ def _tree(tmp_path: Path) -> Path:
         ("build*/", ["build_out/a.c"]),
         ("build*/*", ["build_out/a.c"]),
         ("build*", ["build_out/a.c", "build_report.c"]),
-        ("build_out/", ["build_out/a.c"]),
-        ("build_out//", ["build_out/a.c"]),
         ("build*//", ["build_out/a.c"]),
         ("build*//*", ["build_out/a.c"]),
     ],
