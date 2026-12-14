@@ -606,7 +606,9 @@ def _whitelist_skip_message(url: str, whitelist) -> str:
     return ""
 
 
-ONE_DEPTH_MESSAGE = "Downloaded 1 depth only"
+def _one_depth_message(reason: str) -> str:
+    """Success text when only repository root files were downloaded."""
+    return f"Downloaded 1 depth only. {reason}"
 
 
 def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_to: str = "",
@@ -631,6 +633,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
     downloaded_link = ""
     size_limit_blocked = False
     downloaded_one_depth = False
+    one_depth_reason = ""
     attempted_root_only = False
     log_file_name = "fosslight_download_" + \
         datetime.now().strftime('%Y%m%d_%H-%M-%S')+".txt"
@@ -750,6 +753,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                             downloaded_link = change_ssh_link_to_https(repo_url)
                             success = True
                             downloaded_one_depth = root_only
+                            if root_only:
+                                one_depth_reason = "timeout" if force_root_only else "whitelist"
                             msg = ""
                             msg_wget = ""
                             break
@@ -776,6 +781,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         downloaded_link = ""
                         size_limit_blocked = False
                         downloaded_one_depth = False
+                        one_depth_reason = ""
                         attempted_root_only = False
 
                     # NuGet publishes a binary nupkg. Clone the nuspec repository commit.
@@ -811,6 +817,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                 oss_version = nuget["version"]
                                 clarified_from_git = ""
                                 downloaded_one_depth = root_only
+                                if root_only:
+                                    one_depth_reason = "timeout" if force_root_only else "whitelist"
                                 msg = ""
                                 msg_wget = ""
                             else:
@@ -862,6 +870,10 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                                         oss_version = checked_out_ref or checkout_ref
                                         clarified_from_git = ""
                                         downloaded_one_depth = root_only
+                                        if root_only:
+                                            one_depth_reason = (
+                                                "timeout" if force_root_only else "whitelist"
+                                            )
                                         msg = ""
                                         msg_wget = ""
                                     else:
@@ -899,6 +911,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         downloaded_link = link
                         success = True
                         downloaded_one_depth = root_only
+                        if root_only:
+                            one_depth_reason = "timeout" if force_root_only else "whitelist"
                     elif root_only:
                         success = False
                     size_limit_blocked = _is_size_limit_block_message(msg)
@@ -946,7 +960,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
         elif success:
             # wget/gem may succeed after git failed; do not keep leftover git fail text.
             # A root-only download is still a success, and the message says so.
-            msg = ONE_DEPTH_MESSAGE if downloaded_one_depth else ""
+            msg = _one_depth_message(one_depth_reason) if downloaded_one_depth else ""
         elif msg:
             if is_rubygems:
                 msg = f'gem download: {success}'

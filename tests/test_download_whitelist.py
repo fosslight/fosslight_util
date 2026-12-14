@@ -6,7 +6,6 @@ import logging
 import subprocess
 
 from fosslight_util.download import (
-    ONE_DEPTH_MESSAGE,
     TimeOutException,
     _git_repo_key,
     _whitelist_skip_message,
@@ -85,7 +84,7 @@ def test_nuget_repository_in_whitelist_downloads_root_files_only(tmp_path, monke
         whitelist=WHITELIST,
     )
     assert success is True
-    assert msg == ONE_DEPTH_MESSAGE
+    assert msg == "Downloaded 1 depth only. whitelist"
     assert oss_name == "nuget:Azure.Core"
     assert oss_version == "1.50.0"
     assert calls == [True]
@@ -151,7 +150,7 @@ def test_github_repository_in_whitelist_downloads_root_files_only(tmp_path, monk
         whitelist=WHITELIST,
     )
     assert success is True
-    assert msg == ONE_DEPTH_MESSAGE
+    assert msg == "Downloaded 1 depth only. whitelist"
     assert oss_name == "dotnet-roslyn"
     assert oss_version == ""
     assert calls == [True]
@@ -215,7 +214,7 @@ def test_timeout_retries_one_depth_when_requested(tmp_path, monkeypatch):
         root_only_on_timeout=True,
     )
     assert success is True
-    assert msg == ONE_DEPTH_MESSAGE
+    assert msg == "Downloaded 1 depth only. timeout"
     assert oss_name == "dotnet-dotnet"
     assert calls == [False, True]
 
