@@ -65,7 +65,7 @@ def test_nuget_missing_repository_is_an_error(monkeypatch):
 def test_cli_reports_nuget_version_not_commit(tmp_path, monkeypatch):
     calls = []
 
-    def fake_fetch(repo_url, commit, target_dir, size_limit_gb=None):
+    def fake_fetch(repo_url, commit, target_dir, size_limit_gb=None, root_only=False):
         calls.append((repo_url, commit, target_dir))
         return True, "", repo_url
 
@@ -108,7 +108,7 @@ def test_cli_reports_nuget_version_not_commit(tmp_path, monkeypatch):
 def test_failed_commit_retries_checkout_of_nuget_version(tmp_path, monkeypatch):
     clone_calls = []
 
-    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None):
+    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None, root_only=False):
         Path(target_dir).mkdir(parents=True, exist_ok=True)
         (Path(target_dir) / ".git").mkdir()
         return False, f"upload-pack: not our ref {commit}", repo_url
@@ -154,7 +154,7 @@ def test_failed_commit_retries_checkout_of_nuget_version(tmp_path, monkeypatch):
 
 
 def test_size_limit_does_not_retry_nuget_version(tmp_path, monkeypatch):
-    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None):
+    def fail_fetch(repo_url, commit, target_dir, size_limit_gb=None, root_only=False):
         return False, "Download aborted: temporary directory size exceeded limit (1 GB) during fetch", repo_url
 
     monkeypatch.setattr("fosslight_util.download.download_git_at_commit", fail_fetch)

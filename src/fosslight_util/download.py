@@ -606,6 +606,11 @@ def _whitelist_skip_message(url: str, whitelist) -> str:
     return ""
 
 
+def _one_depth_message(reason: str) -> str:
+    """Success text when only repository root files were downloaded."""
+    return f"Downloaded 1 depth only. {reason}"
+
+
 def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_to: str = "",
                              compressed_only: bool = False, ssh_key: str = "",
                              id: str = "", git_token: str = "",
@@ -613,7 +618,9 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                              output: bool = False,
                              size_limit_gb: Optional[float] = None,
                              timeout: int = SIGNAL_TIMEOUT,
-                             whitelist=None
+                             whitelist=None,
+                             root_only_on_timeout: bool = False,
+                             force_root_only: bool = False,
                              ) -> Tuple[bool, str, str, str, str]:
     global logger
 
@@ -625,17 +632,22 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
     clarified_from_git = ""
     downloaded_link = ""
     size_limit_blocked = False
-    whitelist_skipped = False
+    downloaded_one_depth = False
+    one_depth_reason = ""
+    attempted_root_only = False
     log_file_name = "fosslight_download_" + \
         datetime.now().strftime('%Y%m%d_%H-%M-%S')+".txt"
     logger, log_item = init_log(os.path.join(log_dir, log_file_name))
-    link = link.strip()
+    requested_link = link.strip()
+    link = requested_link
+    before_entries = set()
     is_rubygems = False
     link_version_failure = ""
     # One overall deadline for the whole download: git clone, then HTTP/wget.
     owner = _enter_download_watchdog(timeout, new_operation=True)
 
     try:
+        before_entries = _download_dir_entries(target_dir)
         if not link:
             success = False
             msg = "Need a link to download."
@@ -657,58 +669,61 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             if gitiles and not is_rubygems:
                 repo_url, archive_url, checkout_ref, _ref_kind = gitiles
                 existing_entries = _download_dir_entries(target_dir)
-                logger.info(
-                    "Chromium Gitiles path; downloading subdirectory archive: %s",
-                    archive_url,
-                )
-                (
-                    success, downloaded_file, msg_wget, oss_name, oss_version, resolved_link
-                ) = download_wget(
-                    archive_url, target_dir, compressed_only, checkout_to,
-                    size_limit_gb=size_limit_gb,
-                    allow_latest=False,
-                )
                 archive_ok = False
-                if _is_size_limit_block_message(msg_wget):
-                    size_limit_blocked = True
-                    success = False
-                    msg = msg_wget
-                elif success and downloaded_file:
-                    archive_ok = extract_compressed_file(
-                        downloaded_file, target_dir, True, True
-                    )
-                    _raise_if_download_timed_out()
-                    if archive_ok:
-                        downloaded_link = resolved_link
-                        success = True
-                        oss_version = checkout_ref
-                        clarified_from_git = ""
-                        msg = ""
-                        msg_wget = ""
-                    else:
-                        msg_wget = (
-                            f"Failed to extract downloaded file: {downloaded_file}"
-                        )
-                        success = False
-                        try:
-                            if os.path.isfile(downloaded_file):
-                                os.remove(downloaded_file)
-                        except OSError:
-                            pass
-                skip_msg = ""
-                if not archive_ok and not size_limit_blocked:
-                    skip_msg = _whitelist_skip_message(repo_url, whitelist)
-                if skip_msg:
-                    success = False
-                    msg = skip_msg
-                    whitelist_skipped = True
-                    logger.info(msg)
-                elif not archive_ok and not size_limit_blocked:
+                # A timeout retry wants the repository root, not the subdirectory archive.
+                if not force_root_only:
                     logger.info(
-                        "Chromium Gitiles subdirectory archive failed; "
-                        "cloning repository: %s",
-                        repo_url,
+                        "Chromium Gitiles path; downloading subdirectory archive: %s",
+                        archive_url,
                     )
+                    (
+                        success, downloaded_file, msg_wget, oss_name, oss_version, resolved_link
+                    ) = download_wget(
+                        archive_url, target_dir, compressed_only, checkout_to,
+                        size_limit_gb=size_limit_gb,
+                        allow_latest=False,
+                    )
+                    if _is_size_limit_block_message(msg_wget):
+                        size_limit_blocked = True
+                        success = False
+                        msg = msg_wget
+                    elif success and downloaded_file:
+                        archive_ok = extract_compressed_file(
+                            downloaded_file, target_dir, True, True
+                        )
+                        _raise_if_download_timed_out()
+                        if archive_ok:
+                            downloaded_link = resolved_link
+                            success = True
+                            oss_version = checkout_ref
+                            clarified_from_git = ""
+                            msg = ""
+                            msg_wget = ""
+                        else:
+                            msg_wget = (
+                                f"Failed to extract downloaded file: {downloaded_file}"
+                            )
+                            success = False
+                            try:
+                                if os.path.isfile(downloaded_file):
+                                    os.remove(downloaded_file)
+                            except OSError:
+                                pass
+                root_only = False
+                if not archive_ok and not size_limit_blocked:
+                    root_only = force_root_only or bool(
+                        _whitelist_skip_message(repo_url, whitelist)
+                    )
+                    attempted_root_only = attempted_root_only or root_only
+                    if root_only:
+                        logger.info("Downloading root files only: %s", repo_url)
+                    else:
+                        logger.info(
+                            "Chromium Gitiles subdirectory archive failed; "
+                            "cloning repository: %s",
+                            repo_url,
+                        )
+                if not archive_ok and not size_limit_blocked:
                     link_version = gitiles_link_version(link.split(";", 1)[0])
                     clone_attempts = _gitiles_clone_attempts(link_version, checkout_to)
                     for ref, allow_default in clone_attempts:
@@ -727,6 +742,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                             ssh_key, id, git_token, called_cli,
                             size_limit_gb=size_limit_gb,
                             allow_default_branch_fallback=allow_default,
+                            root_only=root_only,
                         )
                         if _is_size_limit_block_message(msg):
                             size_limit_blocked = True
@@ -735,6 +751,9 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         if success_git:
                             downloaded_link = change_ssh_link_to_https(repo_url)
                             success = True
+                            downloaded_one_depth = root_only
+                            if root_only:
+                                one_depth_reason = "timeout" if force_root_only else "whitelist"
                             msg = ""
                             msg_wget = ""
                             break
@@ -760,6 +779,9 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         clarified_from_git = ""
                         downloaded_link = ""
                         size_limit_blocked = False
+                        downloaded_one_depth = False
+                        one_depth_reason = ""
+                        attempted_root_only = False
 
                     # NuGet publishes a binary nupkg. Clone the nuspec repository commit.
                     # If that checkout fails, checkout the NuGet version on the same repo.
@@ -774,113 +796,128 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                             msg = nuget["error"]
                             oss_version = nuget.get("version") or ""
                         else:
-                            skip_msg = _whitelist_skip_message(
+                            root_only = force_root_only or bool(_whitelist_skip_message(
                                 nuget["repo_url"], whitelist
-                            )
-                            if skip_msg:
-                                success = False
-                                msg = skip_msg
-                                oss_version = nuget.get("version") or ""
-                                whitelist_skipped = True
-                                logger.info(msg)
-                            else:
-                                before_commit = _download_dir_entries(target_dir)
-                                success, msg, repo_url = download_git_at_commit(
-                                    nuget["repo_url"], nuget["commit"], target_dir,
-                                    size_limit_gb=size_limit_gb,
+                            ))
+                            attempted_root_only = attempted_root_only or root_only
+                            if root_only:
+                                logger.info(
+                                    "Whitelisted repository; downloading root files only: %s",
+                                    nuget["repo_url"],
                                 )
-                                if success:
-                                    downloaded_link = repo_url
-                                    oss_version = nuget["version"]
-                                    clarified_from_git = ""
-                                    msg = ""
-                                    msg_wget = ""
-                                else:
-                                    size_limit_blocked = _is_size_limit_block_message(msg)
-                                    checkout_ref = (nuget.get("version") or "").strip()
-                                    # A pre-filled directory was refused before init. Do not delete it.
-                                    if (
-                                        not size_limit_blocked
-                                        and checkout_ref
-                                        and "not an empty directory" not in (msg or "")
-                                    ):
-                                        logger.info(
-                                            "NuGet commit checkout failed; "
-                                            "retry checkout %s. %s",
-                                            checkout_ref,
-                                            msg,
-                                        )
+                            before_commit = _download_dir_entries(target_dir)
+                            success, msg, repo_url = download_git_at_commit(
+                                nuget["repo_url"], nuget["commit"], target_dir,
+                                size_limit_gb=size_limit_gb,
+                                root_only=root_only,
+                            )
+                            if success:
+                                downloaded_link = repo_url
+                                oss_version = nuget["version"]
+                                clarified_from_git = ""
+                                downloaded_one_depth = root_only
+                                if root_only:
+                                    one_depth_reason = "timeout" if force_root_only else "whitelist"
+                                msg = ""
+                                msg_wget = ""
+                            else:
+                                size_limit_blocked = _is_size_limit_block_message(msg)
+                                checkout_ref = (nuget.get("version") or "").strip()
+                                # A pre-filled directory was refused before init. Do not delete it.
+                                if (
+                                    not size_limit_blocked
+                                    and checkout_ref
+                                    and "not an empty directory" not in (msg or "")
+                                ):
+                                    logger.info(
+                                        "NuGet commit checkout failed; "
+                                        "retry checkout %s. %s",
+                                        checkout_ref,
+                                        msg,
+                                    )
+                                    _remove_new_download_entries(
+                                        target_dir, before_commit
+                                    )
+                                    (
+                                        success_git,
+                                        checkout_msg,
+                                        _,
+                                        checked_out_ref,
+                                        _,
+                                    ) = download_git_clone(
+                                        repo_url,
+                                        target_dir,
+                                        checkout_ref,
+                                        "",
+                                        "",
+                                        ssh_key,
+                                        id,
+                                        git_token,
+                                        called_cli,
+                                        size_limit_gb=size_limit_gb,
+                                        allow_default_branch_fallback=False,
+                                        root_only=root_only,
+                                    )
+                                    if _is_size_limit_block_message(checkout_msg):
+                                        size_limit_blocked = True
+                                        success = False
+                                        msg = checkout_msg
+                                    elif success_git:
+                                        success = True
+                                        downloaded_link = repo_url
+                                        # Report the tag or branch that was checked out.
+                                        oss_version = checked_out_ref or checkout_ref
+                                        clarified_from_git = ""
+                                        downloaded_one_depth = root_only
+                                        if root_only:
+                                            one_depth_reason = (
+                                                "timeout" if force_root_only else "whitelist"
+                                            )
+                                        msg = ""
+                                        msg_wget = ""
+                                    else:
+                                        success = False
                                         _remove_new_download_entries(
                                             target_dir, before_commit
                                         )
-                                        (
-                                            success_git,
-                                            checkout_msg,
-                                            _,
-                                            checked_out_ref,
-                                            _,
-                                        ) = download_git_clone(
-                                            repo_url,
-                                            target_dir,
-                                            checkout_ref,
-                                            "",
-                                            "",
-                                            ssh_key,
-                                            id,
-                                            git_token,
-                                            called_cli,
-                                            size_limit_gb=size_limit_gb,
-                                            allow_default_branch_fallback=False,
-                                        )
-                                        if _is_size_limit_block_message(checkout_msg):
-                                            size_limit_blocked = True
-                                            success = False
-                                            msg = checkout_msg
-                                        elif success_git:
-                                            success = True
-                                            downloaded_link = repo_url
-                                            # Report the tag or branch that was checked out.
-                                            oss_version = checked_out_ref or checkout_ref
-                                            clarified_from_git = ""
-                                            msg = ""
-                                            msg_wget = ""
-                                        else:
-                                            success = False
-                                            _remove_new_download_entries(
-                                                target_dir, before_commit
+                                        if checkout_msg:
+                                            msg = (
+                                                f"{msg}; checkout {checkout_ref} "
+                                                f"failed: {checkout_msg}"
                                             )
-                                            if checkout_msg:
-                                                msg = (
-                                                    f"{msg}; checkout {checkout_ref} "
-                                                    f"failed: {checkout_msg}"
-                                                )
-                        if success or size_limit_blocked or whitelist_skipped:
+                        if success or size_limit_blocked:
                             break
                         continue
 
                     # General download: git clone → requests → system wget.
-                    # A whitelisted repository is not cloned and not fetched by wget.
-                    skip_msg = _whitelist_skip_message(attempt_link, whitelist)
-                    if skip_msg:
-                        success = False
-                        msg = skip_msg
-                        oss_name = get_github_ossname(
-                            change_ssh_link_to_https(change_src_link_to_https(attempt_link))
+                    # A whitelisted repository is cloned with only its root files
+                    # and is not fetched by wget.
+                    root_only = force_root_only or bool(
+                        _whitelist_skip_message(attempt_link, whitelist)
+                    )
+                    attempted_root_only = attempted_root_only or root_only
+                    if root_only:
+                        logger.info(
+                            "Whitelisted repository; downloading root files only: %s",
+                            attempt_link,
                         )
-                        whitelist_skipped = True
-                        logger.info(msg)
-                        break
                     success_git, msg, oss_name, oss_version, clarified_from_git = download_git_clone(
                         attempt_link, target_dir, attempt_checkout, tag, branch,
-                        ssh_key, id, git_token, called_cli, size_limit_gb=size_limit_gb)
+                        ssh_key, id, git_token, called_cli, size_limit_gb=size_limit_gb,
+                        root_only=root_only)
                     link = change_ssh_link_to_https(attempt_link)
                     if success_git:
                         downloaded_link = link
                         success = True
+                        downloaded_one_depth = root_only
+                        if root_only:
+                            one_depth_reason = "timeout" if force_root_only else "whitelist"
+                    elif root_only:
+                        success = False
                     size_limit_blocked = _is_size_limit_block_message(msg)
                     if size_limit_blocked:
                         success = False
-                    elif (not is_rubygems) and (not success_git):
+                    elif (not is_rubygems) and (not success_git) and not root_only:
                         success, downloaded_file, msg_wget, oss_name, oss_version, resolved_link = download_wget(
                             link, target_dir, compressed_only, attempt_checkout,
                             size_limit_gb=size_limit_gb,
@@ -916,12 +953,13 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                             downloaded_link = link
                     if success or size_limit_blocked:
                         break
-        if size_limit_blocked or whitelist_skipped:
-            # Keep a clear size-limit or whitelist message (do not wrap as git/wget fail)
+        if size_limit_blocked:
+            # Keep a clear size-limit message (do not wrap as git/wget fail)
             pass
         elif success:
-            # wget/gem may succeed after git failed; do not keep leftover git fail text
-            msg = ""
+            # wget/gem may succeed after git failed; do not keep leftover git fail text.
+            # A root-only download is still a success, and the message says so.
+            msg = _one_depth_message(one_depth_reason) if downloaded_one_depth else ""
         elif msg:
             if is_rubygems:
                 msg = f'gem download: {success}'
@@ -935,11 +973,29 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             link_version_failure
             and not success
             and not size_limit_blocked
-            and not whitelist_skipped
             and msg
         ):
             msg = f"link version failed ({link_version_failure}); {msg}"
 
+    except TimeOutException as error:
+        # The deadline already passed. A root-only retry needs its own timeout.
+        if root_only_on_timeout and not force_root_only and not attempted_root_only:
+            logger.info("Download timed out; retrying 1 depth only: %s", requested_link)
+            _remove_new_download_entries(target_dir, before_entries)
+            (
+                retry_success, retry_msg, retry_name, retry_version, retry_clarified
+            ) = cli_download_and_extract(
+                requested_link, target_dir, log_dir, checkout_to,
+                compressed_only, ssh_key, id, git_token, called_cli,
+                output, size_limit_gb=size_limit_gb, timeout=timeout,
+                whitelist=whitelist, root_only_on_timeout=False,
+                force_root_only=True,
+            )
+            if retry_success or _is_size_limit_block_message(retry_msg):
+                return retry_success, retry_msg, retry_name, retry_version, retry_clarified
+            _remove_new_download_entries(target_dir, before_entries)
+        success = False
+        msg = str(error)
     except Exception as error:
         success = False
         msg = str(error)
@@ -1477,11 +1533,19 @@ def _dir_size_bytes(path: str) -> int:
     return total
 
 
-def build_shallow_clone_cmd(git_url: str, target_dir: str, refs_to_checkout: str = "") -> List[str]:
+def build_shallow_clone_cmd(
+    git_url: str,
+    target_dir: str,
+    refs_to_checkout: str = "",
+    root_only: bool = False,
+) -> List[str]:
     cmd = [
         "git", "-c", "credential.helper=", "-c", "credential.helper=!",
         "clone", "--depth", "1", "--single-branch",
     ]
+    if root_only:
+        # Cone sparse checkout starts with the root files. blob:none skips other blobs.
+        cmd.extend(["--filter=blob:none", "--sparse"])
     if refs_to_checkout:
         cmd.extend(["--branch", refs_to_checkout])
     cmd.extend([git_url, target_dir])
@@ -1602,6 +1666,7 @@ def download_git_repository(
     credential_id: str = "",
     git_token: str = "",
     allow_default_branch_fallback: bool = True,
+    root_only: bool = False,
 ):
     success = False
     oss_version = ""
@@ -1610,8 +1675,11 @@ def download_git_repository(
     logger.info(f"Download git url :{git_url}, version:{refs_to_checkout}")
 
     env = _git_batch_env()
+    before_entries = _download_dir_entries(target_dir)
 
-    cmd = build_shallow_clone_cmd(git_url, target_dir, refs_to_checkout)
+    cmd = build_shallow_clone_cmd(
+        git_url, target_dir, refs_to_checkout, root_only=root_only
+    )
     logger.info(f"Shallow clone cmd: {' '.join(cmd)}")
     ok, err = run_git_clone_with_size_guard(
         cmd, env, target_dir, size_limit_gb=size_limit_gb
@@ -1623,14 +1691,22 @@ def download_git_repository(
         return success, oss_version, msg
 
     msg = err
-    # If branch/tag clone failed, fall back to default-branch shallow clone
-    if refs_to_checkout and allow_default_branch_fallback:
+    # A size-limit failure keeps the files it already wrote. Do not clone again.
+    if (
+        refs_to_checkout
+        and allow_default_branch_fallback
+        and not _is_size_limit_block_message(err)
+    ):
+        # The failed ref clone can leave .git behind and block the next clone.
+        _remove_new_download_entries(target_dir, before_entries)
         logger.info(
             f"Shallow clone with ref '{refs_to_checkout}' failed; "
             "retrying default branch shallow clone."
         )
         Path(target_dir).mkdir(parents=True, exist_ok=True)
-        fallback_cmd = build_shallow_clone_cmd(git_url, target_dir, "")
+        fallback_cmd = build_shallow_clone_cmd(
+            git_url, target_dir, "", root_only=root_only
+        )
         ok2, err2 = run_git_clone_with_size_guard(
             fallback_cmd, env, target_dir, size_limit_gb=size_limit_gb
         )
@@ -1695,7 +1771,7 @@ def _destination_not_empty(path):
     return any(Path(path).iterdir())
 
 
-def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
+def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None, root_only=False):
     """Fetch one commit and check it out. git clone --branch accepts only a branch or tag.
 
     Returns (success, message, normalized_repo_url).
@@ -1720,6 +1796,11 @@ def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
     if not ok:
         return False, err, repo_url
     fetch_cmd = git + ["fetch", "--depth", "1", "origin", commit]
+    if root_only:
+        ok, err = _run_git(git + ["sparse-checkout", "set", "--cone"], env)
+        if not ok:
+            return False, err, repo_url
+        fetch_cmd = git + ["fetch", "--filter=blob:none", "--depth", "1", "origin", commit]
     logger.info(f"Fetch commit cmd: {' '.join(fetch_cmd)}")
     ok, err = run_git_clone_with_size_guard(
         fetch_cmd, env, target_dir, size_limit_gb=size_limit_gb
@@ -1741,7 +1822,8 @@ def download_git_at_commit(repo_url, commit, target_dir, size_limit_gb=None):
 def download_git_clone(git_url, target_dir, checkout_to="", tag="", branch="",
                        ssh_key="", id="", git_token="", called_cli=True,
                        size_limit_gb: Optional[float] = None,
-                       allow_default_branch_fallback: bool = True):
+                       allow_default_branch_fallback: bool = True,
+                       root_only: bool = False):
     git_url = _normalize_git_url_for_clone(git_url)
     oss_name = get_github_ossname(git_url)
     refs_to_checkout, decided_clarified = _resolve_refs_to_checkout(
@@ -1768,6 +1850,7 @@ def download_git_clone(git_url, target_dir, checkout_to="", tag="", branch="",
                         size_limit_gb=size_limit_gb,
                         credential_id=id, git_token=git_token,
                         allow_default_branch_fallback=allow_default_branch_fallback,
+                        root_only=root_only,
                     )
             else:
                 git_url = _git_url_with_http_credentials(git_url, credential_id=id, git_token=git_token)
@@ -1776,6 +1859,7 @@ def download_git_clone(git_url, target_dir, checkout_to="", tag="", branch="",
                     size_limit_gb=size_limit_gb,
                     credential_id=id, git_token=git_token,
                     allow_default_branch_fallback=allow_default_branch_fallback,
+                    root_only=root_only,
                 )
             if repo_msg and not success:
                 msg = repo_msg
@@ -2542,8 +2626,11 @@ def main():
     parser.add_argument('--timeout', help='Overall download timeout in seconds (0 for unlimited)',
                         type=int, dest='timeout', default=SIGNAL_TIMEOUT)
     parser.add_argument('--whitelist',
-                        help='Git repository URL to skip without downloading. Repeat for each repository.',
+                        help='Download only the files at the root of this git repository. Repeat for each repository.',
                         action='append', dest='whitelist', default=None)
+    parser.add_argument('--root-only-on-timeout',
+                        help='When the download times out, retry with only the files at the repository root',
+                        action='store_true', dest='root_only_on_timeout', default=False)
 
     src_link = ""
     target_dir = os.getcwd()
@@ -2581,7 +2668,8 @@ def main():
         cli_download_and_extract(src_link, target_dir, log_dir, checkout_to,
                                  compressed_only, "", "", "", False,
                                  output, size_limit_gb=size_limit_gb, timeout=args.timeout,
-                                 whitelist=args.whitelist)
+                                 whitelist=args.whitelist,
+                                 root_only_on_timeout=args.root_only_on_timeout)
 
 
 if __name__ == '__main__':
