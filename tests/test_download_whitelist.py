@@ -4,6 +4,7 @@
 
 import logging
 import subprocess
+from pathlib import Path
 
 from fosslight_util.download import (
     TimeOutException,
@@ -275,3 +276,105 @@ def test_root_only_clone_omits_directories(tmp_path):
     assert success is True, msg
     names = sorted(path.name for path in target.iterdir() if path.name != ".git")
     assert names == ["LICENSE"]
+
+
+def test_failed_ref_clone_is_cleared_before_default_branch_retry(tmp_path, monkeypatch):
+    target = tmp_path / "out"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    calls = []
+
+    def fake_guard(cmd, _env, target_dir, size_limit_gb=None):
+        calls.append(cmd)
+        if "--branch" in cmd:
+            dest = Path(target_dir)
+            (dest / ".git").mkdir()
+            (dest / "partial").write_text("x")
+            return False, "clone failed"
+        dest = Path(target_dir)
+        assert not (dest / "partial").exists()
+        assert (dest / "keep.txt").is_file()
+        return True, ""
+
+    monkeypatch.setattr("fosslight_util.download.run_git_clone_with_size_guard", fake_guard)
+    success, version, msg = download_git_repository(
+        "missing-ref", "https://github.com/dotnet/dotnet", str(target)
+    )
+    assert success is True, msg
+    assert version == ""
+    assert len(calls) == 2
+    assert (target / "keep.txt").is_file()
+
+
+def test_size_limit_keeps_files_and_skips_default_branch_retry(tmp_path, monkeypatch):
+    target = tmp_path / "out"
+    calls = []
+
+    def fake_guard(_cmd, _env, target_dir, size_limit_gb=None):
+        calls.append(target_dir)
+        (tmp_path / "out").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "out" / "big.bin").write_text("x")
+        return False, "Download aborted due to size limit (1 GB)"
+
+    monkeypatch.setattr("fosslight_util.download.run_git_clone_with_size_guard", fake_guard)
+    success, _version, msg = download_git_repository(
+        "v1", "https://github.com/dotnet/dotnet", str(target)
+    )
+    assert success is False
+    assert "size limit" in msg
+    assert calls == [str(target)]
+    assert (target / "big.bin").is_file()
+
+
+def test_timeout_retry_skips_gitiles_archive(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_clone(git_url, *_args, **kwargs):
+        calls.append((git_url, kwargs.get("root_only")))
+        return True, "", "chromium-src", "", ""
+
+    monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
+    monkeypatch.setattr(
+        "fosslight_util.download.download_wget",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("wget")),
+    )
+    _patch_log(monkeypatch)
+    link = (
+        "https://chromium.googlesource.com/chromium/src/"
+        "+/refs/tags/114.0.5735.358/third_party/boringssl/"
+    )
+    success, msg, _name, _version, _clarified = cli_download_and_extract(
+        link,
+        str(tmp_path / "out"),
+        str(tmp_path / "log"),
+        called_cli=False,
+        force_root_only=True,
+    )
+    assert success is True
+    assert msg == "Downloaded 1 depth only. timeout"
+    assert calls == [("https://chromium.googlesource.com/chromium/src", True)]
+
+
+def test_timeout_retry_keeps_size_limit_result(tmp_path, monkeypatch):
+    def fake_clone(*_args, **kwargs):
+        if kwargs.get("root_only"):
+            target = tmp_path / "out"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "kept.bin").write_text("x")
+            return False, "Download aborted due to size limit (1 GB)", "dotnet-dotnet", "", ""
+        raise TimeOutException("Download timeout 1s", 1)
+
+    monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
+    _patch_log(monkeypatch)
+    success, msg, *_ = cli_download_and_extract(
+        "https://github.com/dotnet/dotnet",
+        str(tmp_path / "out"),
+        str(tmp_path / "log"),
+        called_cli=False,
+        timeout=30,
+        root_only_on_timeout=True,
+    )
+    assert success is False
+    assert "size limit" in msg
+    assert "Download timeout" not in msg
+    assert (tmp_path / "out" / "kept.bin").is_file()

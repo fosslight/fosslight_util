@@ -669,44 +669,46 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             if gitiles and not is_rubygems:
                 repo_url, archive_url, checkout_ref, _ref_kind = gitiles
                 existing_entries = _download_dir_entries(target_dir)
-                logger.info(
-                    "Chromium Gitiles path; downloading subdirectory archive: %s",
-                    archive_url,
-                )
-                (
-                    success, downloaded_file, msg_wget, oss_name, oss_version, resolved_link
-                ) = download_wget(
-                    archive_url, target_dir, compressed_only, checkout_to,
-                    size_limit_gb=size_limit_gb,
-                    allow_latest=False,
-                )
                 archive_ok = False
-                if _is_size_limit_block_message(msg_wget):
-                    size_limit_blocked = True
-                    success = False
-                    msg = msg_wget
-                elif success and downloaded_file:
-                    archive_ok = extract_compressed_file(
-                        downloaded_file, target_dir, True, True
+                # A timeout retry wants the repository root, not the subdirectory archive.
+                if not force_root_only:
+                    logger.info(
+                        "Chromium Gitiles path; downloading subdirectory archive: %s",
+                        archive_url,
                     )
-                    _raise_if_download_timed_out()
-                    if archive_ok:
-                        downloaded_link = resolved_link
-                        success = True
-                        oss_version = checkout_ref
-                        clarified_from_git = ""
-                        msg = ""
-                        msg_wget = ""
-                    else:
-                        msg_wget = (
-                            f"Failed to extract downloaded file: {downloaded_file}"
-                        )
+                    (
+                        success, downloaded_file, msg_wget, oss_name, oss_version, resolved_link
+                    ) = download_wget(
+                        archive_url, target_dir, compressed_only, checkout_to,
+                        size_limit_gb=size_limit_gb,
+                        allow_latest=False,
+                    )
+                    if _is_size_limit_block_message(msg_wget):
+                        size_limit_blocked = True
                         success = False
-                        try:
-                            if os.path.isfile(downloaded_file):
-                                os.remove(downloaded_file)
-                        except OSError:
-                            pass
+                        msg = msg_wget
+                    elif success and downloaded_file:
+                        archive_ok = extract_compressed_file(
+                            downloaded_file, target_dir, True, True
+                        )
+                        _raise_if_download_timed_out()
+                        if archive_ok:
+                            downloaded_link = resolved_link
+                            success = True
+                            oss_version = checkout_ref
+                            clarified_from_git = ""
+                            msg = ""
+                            msg_wget = ""
+                        else:
+                            msg_wget = (
+                                f"Failed to extract downloaded file: {downloaded_file}"
+                            )
+                            success = False
+                            try:
+                                if os.path.isfile(downloaded_file):
+                                    os.remove(downloaded_file)
+                            except OSError:
+                                pass
                 root_only = False
                 if not archive_ok and not size_limit_blocked:
                     root_only = force_root_only or bool(
@@ -714,10 +716,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                     )
                     attempted_root_only = attempted_root_only or root_only
                     if root_only:
-                        logger.info(
-                            "Whitelisted repository; downloading root files only: %s",
-                            repo_url,
-                        )
+                        logger.info("Downloading root files only: %s", repo_url)
                     else:
                         logger.info(
                             "Chromium Gitiles subdirectory archive failed; "
@@ -992,7 +991,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                 whitelist=whitelist, root_only_on_timeout=False,
                 force_root_only=True,
             )
-            if retry_success:
+            if retry_success or _is_size_limit_block_message(retry_msg):
                 return retry_success, retry_msg, retry_name, retry_version, retry_clarified
             _remove_new_download_entries(target_dir, before_entries)
         success = False
@@ -1676,6 +1675,7 @@ def download_git_repository(
     logger.info(f"Download git url :{git_url}, version:{refs_to_checkout}")
 
     env = _git_batch_env()
+    before_entries = _download_dir_entries(target_dir)
 
     cmd = build_shallow_clone_cmd(
         git_url, target_dir, refs_to_checkout, root_only=root_only
@@ -1691,8 +1691,14 @@ def download_git_repository(
         return success, oss_version, msg
 
     msg = err
-    # If branch/tag clone failed, fall back to default-branch shallow clone
-    if refs_to_checkout and allow_default_branch_fallback:
+    # A size-limit failure keeps the files it already wrote. Do not clone again.
+    if (
+        refs_to_checkout
+        and allow_default_branch_fallback
+        and not _is_size_limit_block_message(err)
+    ):
+        # The failed ref clone can leave .git behind and block the next clone.
+        _remove_new_download_entries(target_dir, before_entries)
         logger.info(
             f"Shallow clone with ref '{refs_to_checkout}' failed; "
             "retrying default branch shallow clone."
