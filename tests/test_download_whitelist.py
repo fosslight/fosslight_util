@@ -6,6 +6,8 @@ import logging
 import subprocess
 
 from fosslight_util.download import (
+    ONE_DEPTH_MESSAGE,
+    TimeOutException,
     _git_repo_key,
     _whitelist_skip_message,
     build_shallow_clone_cmd,
@@ -83,7 +85,7 @@ def test_nuget_repository_in_whitelist_downloads_root_files_only(tmp_path, monke
         whitelist=WHITELIST,
     )
     assert success is True
-    assert msg == ""
+    assert msg == ONE_DEPTH_MESSAGE
     assert oss_name == "nuget:Azure.Core"
     assert oss_version == "1.50.0"
     assert calls == [True]
@@ -149,7 +151,7 @@ def test_github_repository_in_whitelist_downloads_root_files_only(tmp_path, monk
         whitelist=WHITELIST,
     )
     assert success is True
-    assert msg == ""
+    assert msg == ONE_DEPTH_MESSAGE
     assert oss_name == "dotnet-roslyn"
     assert oss_version == ""
     assert calls == [True]
@@ -179,6 +181,64 @@ def test_whitelist_clone_failure_does_not_use_wget(tmp_path, monkeypatch):
     assert success is False
     assert "clone failed" in msg
     assert "wget" not in msg
+
+
+def _patch_log(monkeypatch):
+    monkeypatch.setattr(
+        "fosslight_util.download.init_log",
+        lambda *args, **kwargs: (logging.getLogger("whitelist-test"), None),
+    )
+
+
+def test_timeout_retries_one_depth_when_requested(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_clone(*_args, **kwargs):
+        root_only = kwargs.get("root_only")
+        calls.append(root_only)
+        if root_only:
+            return True, "", "dotnet-dotnet", "", ""
+        raise TimeOutException("Download timeout 1s", 1)
+
+    monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
+    monkeypatch.setattr(
+        "fosslight_util.download.download_wget",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("wget")),
+    )
+    _patch_log(monkeypatch)
+    success, msg, oss_name, _oss_version, _clarified = cli_download_and_extract(
+        "https://github.com/dotnet/dotnet",
+        str(tmp_path / "out"),
+        str(tmp_path / "log"),
+        called_cli=False,
+        timeout=30,
+        root_only_on_timeout=True,
+    )
+    assert success is True
+    assert msg == ONE_DEPTH_MESSAGE
+    assert oss_name == "dotnet-dotnet"
+    assert calls == [False, True]
+
+
+def test_timeout_without_flag_does_not_retry_one_depth(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_clone(*_args, **kwargs):
+        calls.append(kwargs.get("root_only"))
+        raise TimeOutException("Download timeout 1s", 1)
+
+    monkeypatch.setattr("fosslight_util.download.download_git_clone", fake_clone)
+    _patch_log(monkeypatch)
+    success, msg, *_ = cli_download_and_extract(
+        "https://github.com/dotnet/dotnet",
+        str(tmp_path / "out"),
+        str(tmp_path / "log"),
+        called_cli=False,
+        timeout=30,
+    )
+    assert success is False
+    assert msg == "Download timeout 1s"
+    assert calls == [False]
 
 
 def test_root_only_clone_command_skips_blobs_and_directories():

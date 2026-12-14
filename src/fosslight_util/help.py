@@ -72,6 +72,8 @@ _HELP_MESSAGE_DOWNLOAD = """
     -l <GB>               Max download size in GB (omit for unlimited)
     --timeout <sec>       Overall download timeout including git clone (default: 600, 0 for unlimited)
     --whitelist <url>     Download only files at the repository root. Repeat for each URL.
+    --root-only-on-timeout
+                          On timeout, retry and download only files at the repository root
     -z                    Unzip only compressed file
     -o                    Generate summary output file
     -h                    Show this help message
