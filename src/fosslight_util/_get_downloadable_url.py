@@ -717,6 +717,9 @@ def extract_name_version_from_link(link, checkout_version, allow_latest=True):
                         )
             elif allow_latest:
                 need_latest = True
+        elif pkg_type == "cargo" and not oss_version and allow_latest:
+            # A crates.io download URL needs a version. Look up latest only when none was given.
+            need_latest = True
         if need_latest:
             latest_ver = get_latest_package_version(link, pkg_type, origin_name)
             if latest_ver:
@@ -918,6 +921,21 @@ def get_latest_package_version(link, pkg_type, oss_name):
             latest_pkg = _find_packagist_package_entry(packages)
             if latest_pkg:
                 find_version = (latest_pkg.get('version') or '').strip()
+        elif pkg_type == 'cargo':
+            # crates.io rejects requests that send the default Python User-Agent.
+            cargo_response = requests.get(
+                f'https://crates.io/api/v1/crates/{oss_name}',
+                timeout=_HTTP_TIMEOUT,
+                headers={'User-Agent': 'fosslight_util'},
+            )
+            if cargo_response.status_code == 200:
+                crate = cargo_response.json().get('crate') or {}
+                find_version = (
+                    crate.get('max_stable_version')
+                    or crate.get('max_version')
+                    or crate.get('newest_version')
+                    or ''
+                )
     except Exception as e:
         logger.info(f'Fail to get latest package version({link}:{e})')
     return find_version
