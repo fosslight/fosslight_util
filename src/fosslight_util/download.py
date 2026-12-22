@@ -24,6 +24,7 @@ from fosslight_util._get_downloadable_url import (
 from fosslight_util.help import print_help_msg_download
 import fosslight_util.constant as constant
 from fosslight_util.set_log import init_log
+from fosslight_util.tar_safety import safe_tar_members
 import time
 import threading
 import platform
@@ -2416,7 +2417,7 @@ def _fix_extracted_permissions(path: str) -> None:
 def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
     try:
         with contextlib.closing(tarfile.open(fname, open_mode)) as tf:
-            tf.extractall(path=extract_path)
+            tf.extractall(path=extract_path, members=safe_tar_members(tf, extract_path))
     except PermissionError as perm_err:
         logger.warning(
             f"Permission error while extracting '{fname}': {perm_err}. "
@@ -2424,7 +2425,7 @@ def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
         )
         _fix_extracted_permissions(extract_path)
         with contextlib.closing(tarfile.open(fname, open_mode)) as tf:
-            members = tf.getmembers()
+            members = safe_tar_members(tf, extract_path)
             for m in members:
                 if m.isdir():
                     m.mode = m.mode | 0o755
@@ -2491,7 +2492,7 @@ def extract_compressed_file(fname, extract_path, remove_after_extract=True, comp
                 unzip(fname, extract_path)
             elif fname.endswith(".crate"):
                 with contextlib.closing(tarfile.open(fname, "r:gz")) as t:
-                    t.extractall(path=extract_path)
+                    t.extractall(path=extract_path, members=safe_tar_members(t, extract_path))
             elif fname.lower().endswith(".src.rpm"):
                 if not extract_rpm_payload(fname, extract_path):
                     success = False
