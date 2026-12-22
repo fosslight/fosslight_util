@@ -2492,7 +2492,7 @@ def extract_compressed_file(fname, extract_path, remove_after_extract=True, comp
                 unzip(fname, extract_path)
             elif fname.endswith(".crate"):
                 with contextlib.closing(tarfile.open(fname, "r:gz")) as t:
-                    t.extractall(path=extract_path)
+                    t.extractall(path=extract_path, members=safe_tar_members(t, extract_path))
             elif fname.lower().endswith(".src.rpm"):
                 if not extract_rpm_payload(fname, extract_path):
                     success = False
