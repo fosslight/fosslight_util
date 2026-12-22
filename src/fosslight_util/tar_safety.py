@@ -64,7 +64,7 @@ def safe_tar_members(tf, extract_path):
         if name in (".", "./"):
             continue
         if _unsafe_name(name) or _resolve(base, name) is None:
-            logger.warning("Skipping tar member outside destination: %r", name)
+            logger.warning("Skipping tar member outside destination: %r", name)  # noqa: E501
             continue
         if not (member.isfile() or member.isdir()
                 or member.issym() or member.islnk()):
