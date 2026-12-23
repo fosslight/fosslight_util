@@ -666,37 +666,66 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             branch = ''.join(src_info.get("branch", "")).split('=')[-1]
             is_rubygems = src_info.get("rubygems", False)
             debian_snapshot_handled = False
-            tracker_source, tracker_git = resolve_debian_tracker(link)
+            tracker_source, tracker_git = resolve_debian_tracker(
+                link, timeout=_download_request_timeout(10)
+            )
+            _raise_if_download_timed_out()
             if tracker_source:
                 checkout_text = (checkout_to or "").strip()
-                exact_git_ref = (
-                    _debian_exact_checkout_ref(tracker_git, checkout_text)
-                    if tracker_git and checkout_text else ""
-                )
+                exact_git_ref = ""
+                if tracker_git and checkout_text:
+                    exact_git_ref = _debian_exact_checkout_ref(
+                        tracker_git, checkout_text
+                    )
+                    _raise_if_download_timed_out()
                 if exact_git_ref:
                     logger.info(
                         "Debian tracker exact version %s -> %s (%s)",
                         checkout_text, tracker_git, exact_git_ref,
                     )
                     link = tracker_git
-                elif checkout_text and debian_snapshot_source_archives(
-                    tracker_source, checkout_text
-                ):
-                    logger.info(
-                        "Debian tracker exact snapshot version %s %s",
+                elif checkout_text:
+                    snapshot_archives = debian_snapshot_source_archives(
                         tracker_source, checkout_text,
+                        timeout=_download_request_timeout(10),
                     )
-                    (
-                        success, msg, downloaded_link
-                    ) = download_debian_snapshot_source(
-                        tracker_source, checkout_text, target_dir,
-                        size_limit_gb=size_limit_gb,
-                    )
-                    debian_snapshot_handled = True
-                    if success:
-                        oss_name = tracker_source
-                        oss_version = checkout_text
-                        msg = ""
+                    _raise_if_download_timed_out()
+                    if snapshot_archives:
+                        root_only = force_root_only or bool(
+                            tracker_git and _whitelist_skip_message(
+                                tracker_git, whitelist
+                            )
+                        )
+                        if root_only:
+                            success = False
+                            msg = (
+                                "Debian snapshot root-only download is not supported"
+                            )
+                            debian_snapshot_handled = True
+                        else:
+                            logger.info(
+                                "Debian tracker exact snapshot version %s %s",
+                                tracker_source, checkout_text,
+                            )
+                            (
+                                success, msg, downloaded_link
+                            ) = download_debian_snapshot_source(
+                                tracker_source, checkout_text, target_dir,
+                                size_limit_gb=size_limit_gb,
+                                archives=snapshot_archives,
+                            )
+                            debian_snapshot_handled = True
+                            if success:
+                                oss_name = tracker_source
+                                oss_version = checkout_text
+                                msg = ""
+                    else:
+                        success = False
+                        msg = (
+                            "Debian snapshot exact version not found: "
+                            f"{tracker_source} {checkout_text}"
+                        )
+                        debian_snapshot_handled = True
                 elif tracker_git:
                     logger.info(
                         "Debian tracker git repository: %s", tracker_git
@@ -1108,7 +1137,8 @@ def get_remote_refs(git_url: str):
         cp = subprocess.run(
             ["git", "-c", "credential.helper=", "-c", "credential.helper=!",
              "ls-remote", "--tags", "--heads", git_url],
-            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_download_request_timeout(30),
             stdin=subprocess.DEVNULL)
         if cp.returncode == 0:
             for line in cp.stdout.splitlines():
@@ -1437,8 +1467,9 @@ def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], 
 
     # Keep the full Debian revision. SemVer would otherwise collapse
     # 3.5.8-5+deb9u3 to patch 3.5.8 and pick a shorter ref such as 3.5.8.orig.
+    # Compare the complete version so 1.2.3-1 does not match debian/2.1.2.3-1.
     if _hint_has_full_debian_or_build_version(base):
-        suffix_hit = _match_boundary_suffix_ref(base, ref_set)
+        suffix_hit = _match_debian_version_ref(base, ref_set)
         if suffix_hit is not None:
             return suffix_hit, clarified_version_from_oss_version(suffix_hit)
 
@@ -1446,11 +1477,39 @@ def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], 
     if resolved:
         return ref, clar
 
-    suffix_hit = _match_boundary_suffix_ref(base, ref_set)
-    if suffix_hit is not None:
-        return suffix_hit, clarified_version_from_oss_version(suffix_hit)
+    # A Debian revision already used the complete-version matcher above.
+    if not _hint_has_full_debian_or_build_version(base):
+        suffix_hit = _match_boundary_suffix_ref(base, ref_set)
+        if suffix_hit is not None:
+            return suffix_hit, clarified_version_from_oss_version(suffix_hit)
 
     return None, None
+
+
+def _match_debian_version_ref(base: str, ref_set: set) -> Optional[str]:
+    """Match a complete Debian version, including a debian/ or path prefix."""
+    hit = _match_exact_or_v_prefix_ref(base, ref_set)
+    if hit is not None:
+        return hit
+    base_lower = (base or "").strip().lower()
+    if not base_lower:
+        return None
+    matches = []
+    for ref in ref_set:
+        ref_lower = ref.lower()
+        tail = ref_lower.rsplit("/", 1)[-1]
+        if tail == base_lower or tail == f"v{base_lower}":
+            matches.append(ref)
+            continue
+        if not ref_lower.endswith(base_lower):
+            continue
+        prefix_len = len(ref_lower) - len(base_lower)
+        # Do not treat '.' as a boundary: 1.2.3-1 must not match 2.1.2.3-1.
+        if prefix_len > 0 and ref_lower[prefix_len - 1] in {"-", "_", "/", "@"}:
+            matches.append(ref)
+    if not matches:
+        return None
+    return min(matches, key=lambda item: (len(item), item.lower()))
 
 
 def _debian_exact_checkout_ref(git_url: str, version: str) -> str:
@@ -1463,60 +1522,128 @@ def _debian_exact_checkout_ref(git_url: str, version: str) -> str:
         ref for ref in (ref_dict.get("tags", []) + ref_dict.get("branches", []))
         if ref and not ref.endswith("^{}")
     }
-    hit = _match_exact_or_v_prefix_ref(version, ref_set)
-    if hit:
-        return hit
-    return _match_boundary_suffix_ref(version, ref_set) or ""
+    return _match_debian_version_ref(version, ref_set) or ""
+
+
+def _debian_snapshot_version_tokens(version: str) -> List[str]:
+    """Return Debian version strings that may appear in snapshot filenames."""
+    text = (version or "").strip().lower()
+    if not text:
+        return []
+    tokens = [text]
+    if ":" in text:
+        tokens.append(text.split(":", 1)[1])
+    upstream_src = tokens[-1]
+    if "-" in upstream_src:
+        tokens.append(upstream_src.rsplit("-", 1)[0])
+    return [token for token in dict.fromkeys(tokens) if token]
+
+
+def _debian_orig_component(name: str) -> str:
+    """Return the addon name from ``.orig-<component>.tar.*``, or ''."""
+    match = re.search(
+        r"\.orig-([A-Za-z0-9-]+)\.tar(?:\.|$)", name or "", re.IGNORECASE
+    )
+    return match.group(1) if match else ""
 
 
 def _pick_debian_snapshot_archives(
     archives: List[Tuple[str, str]], version: str
 ) -> List[Tuple[str, str]]:
     """Prefer the exact Debian revision archives over a shared .orig tarball."""
-    versions = [(version or "").strip().lower()]
-    if versions[0] and ":" in versions[0]:
-        versions.append(versions[0].split(":", 1)[1])
-    orig, debian, other = [], [], []
+    tokens = _debian_snapshot_version_tokens(version)
+    orig, components, debian, other = [], [], [], []
     for name, url in archives:
         low = name.lower()
-        if ".orig.tar" in low:
+        if _debian_orig_component(name):
+            components.append((name, url))
+        elif ".orig.tar" in low:
             orig.append((name, url))
         elif ".debian.tar" in low:
             debian.append((name, url))
         else:
             other.append((name, url))
 
-    def _contains_version(items):
+    def _contains_token(items, token_list):
         return [
             item for item in items
-            if any(token and token in item[0].lower() for token in versions)
+            if any(token and token in item[0].lower() for token in token_list)
         ]
 
-    debian_exact = _contains_version(debian)
-    other_exact = _contains_version(other)
-    if debian_exact and orig:
-        return orig[:1] + debian_exact[:1]
+    def _best_token_matches(items):
+        for token in sorted(tokens, key=len, reverse=True):
+            matched = _contains_token(items, [token])
+            if matched:
+                return matched
+        return []
+
+    orig_match = _best_token_matches(orig) or orig
+    component_match = _best_token_matches(components)
+    debian_exact = _contains_token(debian, tokens[:2] or tokens)
+    other_exact = _contains_token(other, tokens[:2] or tokens)
+    if debian_exact and orig_match:
+        return orig_match[:1] + component_match + debian_exact[:1]
     if other_exact:
         return other_exact[:1]
     if debian_exact:
         return debian_exact[:1]
-    if orig:
-        return orig[:1]
+    if orig_match:
+        return orig_match[:1] + component_match
     return archives[:1]
 
 
-def _single_extracted_subdir(target_dir: str) -> str:
-    """Return the only extracted directory in ``target_dir``, if there is one."""
+def _single_new_extracted_subdir(target_dir: str, before_entries: set) -> str:
+    """Return the only directory created under ``target_dir`` after extraction."""
     try:
         children = [
-            path for path in Path(target_dir).iterdir()
+            os.path.abspath(str(path))
+            for path in Path(target_dir).iterdir()
             if path.is_dir() and not path.is_symlink()
         ]
     except OSError:
         return ""
-    if len(children) == 1:
-        return str(children[0])
+    new_dirs = [path for path in children if path not in before_entries]
+    if len(new_dirs) == 1:
+        return new_dirs[0]
     return ""
+
+
+def _extract_debian_component_archive(archive: str, source_dir: str) -> bool:
+    """Extract ``.orig-<component>`` into ``source_dir/<component>``."""
+    component = _debian_orig_component(os.path.basename(archive))
+    if not component or not source_dir:
+        return False
+    staging = os.path.join(source_dir, f".fosslight-orig-{component}")
+    dest = os.path.join(source_dir, component)
+    try:
+        if os.path.isdir(staging):
+            shutil.rmtree(staging)
+        os.makedirs(staging)
+        if not extract_compressed_file(archive, staging, True, True):
+            return False
+        children = list(Path(staging).iterdir())
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        elif os.path.exists(dest):
+            os.remove(dest)
+        # dpkg-source renames a single top-level directory to the component name.
+        if (
+            len(children) == 1
+            and children[0].is_dir()
+            and not children[0].is_symlink()
+        ):
+            os.replace(str(children[0]), dest)
+        else:
+            os.makedirs(dest)
+            for child in children:
+                os.replace(str(child), os.path.join(dest, child.name))
+        return True
+    except OSError as error:
+        logger.error(f"Debian component extract failed: {error}")
+        return False
+    finally:
+        if os.path.isdir(staging):
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def download_debian_snapshot_source(
@@ -1524,28 +1651,49 @@ def download_debian_snapshot_source(
     version: str,
     target_dir: str,
     size_limit_gb: Optional[float] = None,
+    archives: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[bool, str, str]:
     """Download and extract the exact Debian snapshot source for ``version``.
 
     Returns ``(success, message, resolved_link)``.
     """
-    archives = _pick_debian_snapshot_archives(
-        debian_snapshot_source_archives(source_pkg, version), version
-    )
+    if archives is None:
+        archives = debian_snapshot_source_archives(
+            source_pkg, version, timeout=_download_request_timeout(10)
+        )
+        _raise_if_download_timed_out()
+    # shortcut: format 1.0 .diff.gz reconstruction unsupported, upgrade when a caller needs those packages
+    if any(name.lower().endswith(".diff.gz") for name, _url in archives):
+        return False, "Debian snapshot source format 1.0 is not supported", ""
+    archives = _pick_debian_snapshot_archives(archives, version)
     if not archives:
         return False, f"Debian snapshot version not found: {source_pkg} {version}", ""
 
     Path(target_dir).mkdir(parents=True, exist_ok=True)
+    before_entries = _download_dir_entries(target_dir)
     resolved_link = (
         "https://snapshot.debian.org/package/"
         f"{urllib.parse.quote(source_pkg)}/{urllib.parse.quote(version, safe='')}/"
     )
     downloaded = []
+    remaining_limit = size_limit_gb
+    limit_bytes = _size_limit_bytes(size_limit_gb)
+    used_bytes = 0
     try:
         for name, url in archives:
+            _raise_if_download_timed_out()
+            if limit_bytes is not None:
+                left = limit_bytes - used_bytes
+                if left <= 0:
+                    raise SizeLimitExceeded(
+                        _size_limit_abort_message(
+                            size_limit_gb, "before download", used_bytes
+                        )
+                    )
+                remaining_limit = left / _BYTES_PER_GB
             logger.info(f"Debian snapshot download: {name}")
             local_path, _final_url = download_file(
-                url, target_dir, size_limit_gb=size_limit_gb
+                url, target_dir, size_limit_gb=remaining_limit
             )
             if not local_path:
                 return False, f"Download failed: {url}", ""
@@ -1553,26 +1701,60 @@ def download_debian_snapshot_source(
             if os.path.abspath(local_path) != os.path.abspath(named_path):
                 os.replace(local_path, named_path)
             downloaded.append(named_path)
+            used_bytes += os.path.getsize(named_path)
 
-        orig_files = [path for path in downloaded if ".orig.tar" in os.path.basename(path).lower()]
+        orig_files = [
+            path for path in downloaded
+            if ".orig.tar" in os.path.basename(path).lower()
+            and not _debian_orig_component(os.path.basename(path))
+        ]
+        component_files = [
+            path for path in downloaded
+            if _debian_orig_component(os.path.basename(path))
+        ]
         debian_files = [
             path for path in downloaded if ".debian.tar" in os.path.basename(path).lower()
         ]
         other_files = [
             path for path in downloaded
-            if path not in orig_files and path not in debian_files
+            if path not in orig_files
+            and path not in component_files
+            and path not in debian_files
         ]
         for archive in orig_files or other_files:
             if not extract_compressed_file(archive, target_dir, True, True):
                 return False, f"Failed to extract downloaded file: {archive}", ""
-        extract_into = _single_extracted_subdir(target_dir) or target_dir
+            _raise_if_download_timed_out()
+        extract_into = _single_new_extracted_subdir(target_dir, before_entries)
+        if (component_files or debian_files) and not extract_into:
+            new_dirs = [
+                path for path in _download_dir_entries(target_dir) - before_entries
+                if os.path.isdir(path) and not os.path.islink(path)
+            ]
+            if new_dirs:
+                return False, (
+                    "Failed to extract downloaded file: "
+                    "unresolved upstream directory"
+                ), ""
+            extract_into = target_dir
+        elif not extract_into:
+            extract_into = target_dir
+        for archive in component_files:
+            if not _extract_debian_component_archive(archive, extract_into):
+                return False, f"Failed to extract downloaded file: {archive}", ""
+            _raise_if_download_timed_out()
         for archive in debian_files:
+            debian_dir = os.path.join(extract_into, "debian")
+            if os.path.isdir(debian_dir):
+                shutil.rmtree(debian_dir)
             if not extract_compressed_file(archive, extract_into, True, True):
                 return False, f"Failed to extract downloaded file: {archive}", ""
+            _raise_if_download_timed_out()
     except (SizeLimitExceeded, TimeOutException):
         raise
     except Exception as error:
         return False, str(error), ""
+    _raise_if_download_timed_out()
     return True, "", resolved_link
 
 

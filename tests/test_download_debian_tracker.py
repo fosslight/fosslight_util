@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Debian tracker exact-version download resolution."""
 
+import io
+import tarfile
+from pathlib import Path
+
 from fosslight_util import _get_downloadable_url as downloadable_url
 from fosslight_util.download import (
     _pick_debian_snapshot_archives,
     _try_resolve_checkout_base,
+    download_debian_snapshot_source,
 )
 
 
@@ -74,3 +79,162 @@ def test_snapshot_archives_keep_exact_debian_revision():
     picked = _pick_debian_snapshot_archives(archives, "3.5.8-5+deb9u3")
 
     assert picked == archives
+
+
+def test_checkout_does_not_match_longer_debian_version():
+    ref, _clar = _try_resolve_checkout_base("1.2.3-1", {"debian/2.1.2.3-1"})
+
+    assert ref != "debian/2.1.2.3-1"
+
+    ref, _clar = _try_resolve_checkout_base(
+        "1.2.3-1", {"debian/2.1.2.3-1", "debian/1.2.3-1"}
+    )
+
+    assert ref == "debian/1.2.3-1"
+
+
+def test_snapshot_archives_keep_component_orig():
+    archives = [
+        (
+            "nodejs_18.13.0+dfsg1.orig.tar.xz",
+            "https://snapshot.debian.org/file/orig",
+        ),
+        (
+            "nodejs_18.13.0+dfsg.orig-types-node.tar.xz",
+            "https://snapshot.debian.org/file/old-types",
+        ),
+        (
+            "nodejs_18.13.0+dfsg1.orig-types-node.tar.xz",
+            "https://snapshot.debian.org/file/types",
+        ),
+        (
+            "nodejs_18.13.0+dfsg1-1.debian.tar.xz",
+            "https://snapshot.debian.org/file/deb",
+        ),
+    ]
+
+    picked = _pick_debian_snapshot_archives(archives, "18.13.0+dfsg1-1")
+
+    assert picked == [archives[0], archives[2], archives[3]]
+
+
+def test_snapshot_listing_keeps_diff_and_matching_component_name(monkeypatch):
+    payload = {
+        "fileinfo": {
+            "diff": [{"name": "hello_2.4-3.diff.gz", "archive_name": "debian"}],
+            "orig": [
+                {
+                    "name": "hello-debhelper_2.4.orig.tar.gz",
+                    "archive_name": "debian",
+                },
+                {"name": "hello_2.4.orig.tar.gz", "archive_name": "debian"},
+            ],
+            "types": [
+                {
+                    "name": "nodejs_18.13.0+dfsg.orig-types-node.tar.xz",
+                    "archive_name": "debian",
+                },
+                {
+                    "name": "nodejs_18.13.0+dfsg1.orig-types-node.tar.xz",
+                    "archive_name": "debian",
+                },
+            ],
+        }
+    }
+
+    def fake_get(url, timeout=10):
+        return _FakeResponse(payload=payload)
+
+    monkeypatch.setattr(downloadable_url.requests, "get", fake_get)
+
+    hello = downloadable_url.debian_snapshot_source_archives("hello", "2.4-3")
+    nodejs = downloadable_url.debian_snapshot_source_archives(
+        "nodejs", "18.13.0+dfsg1-1"
+    )
+
+    assert ("hello_2.4-3.diff.gz", "https://snapshot.debian.org/file/diff") in hello
+    assert (
+        "hello_2.4.orig.tar.gz",
+        "https://snapshot.debian.org/file/orig",
+    ) in hello
+    assert (
+        "nodejs_18.13.0+dfsg1.orig-types-node.tar.xz",
+        "https://snapshot.debian.org/file/types",
+    ) in nodejs
+
+
+def _write_tar_gz(path: Path, members):
+    with tarfile.open(path, "w:gz") as archive:
+        for name, content in members:
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            archive.addfile(info, fileobj=io.BytesIO(data))
+
+
+def test_snapshot_extract_uses_new_dir_and_component(tmp_path, monkeypatch):
+    target_dir = tmp_path / "cwd"
+    target_dir.mkdir()
+    (target_dir / "cache").mkdir()
+    archives_dir = tmp_path / "archives"
+    archives_dir.mkdir()
+
+    orig = archives_dir / "pkg_1.0.orig.tar.gz"
+    component = archives_dir / "pkg_1.0.orig-addon.tar.gz"
+    debian = archives_dir / "pkg_1.0-1.debian.tar.gz"
+    _write_tar_gz(orig, [("pkg-1.0/README", "upstream\n")])
+    _write_tar_gz(component, [("wrapper/file.txt", "addon\n")])
+    _write_tar_gz(debian, [("debian/changelog", "pkg (1.0-1)\n")])
+
+    files = {
+        "https://snapshot.debian.org/file/orig": orig,
+        "https://snapshot.debian.org/file/addon": component,
+        "https://snapshot.debian.org/file/deb": debian,
+    }
+
+    def fake_download(url, dest, size_limit_gb=None):
+        src = files[url]
+        copied = Path(dest) / src.name
+        copied.write_bytes(src.read_bytes())
+        return str(copied), url
+
+    monkeypatch.setattr(
+        "fosslight_util.download.download_file", fake_download
+    )
+
+    success, msg, _link = download_debian_snapshot_source(
+        "pkg",
+        "1.0-1",
+        str(target_dir),
+        archives=[
+            ("pkg_1.0.orig.tar.gz", "https://snapshot.debian.org/file/orig"),
+            (
+                "pkg_1.0.orig-addon.tar.gz",
+                "https://snapshot.debian.org/file/addon",
+            ),
+            (
+                "pkg_1.0-1.debian.tar.gz",
+                "https://snapshot.debian.org/file/deb",
+            ),
+        ],
+    )
+
+    assert success, msg
+    assert (target_dir / "pkg-1.0" / "debian" / "changelog").is_file()
+    assert (target_dir / "pkg-1.0" / "addon" / "file.txt").read_text() == "addon\n"
+    assert not (target_dir / "debian").exists()
+
+
+def test_snapshot_format_10_is_not_reported_as_success(tmp_path):
+    success, msg, _link = download_debian_snapshot_source(
+        "hello",
+        "2.4-3",
+        str(tmp_path),
+        archives=[
+            ("hello_2.4.orig.tar.gz", "https://snapshot.debian.org/file/orig"),
+            ("hello_2.4-3.diff.gz", "https://snapshot.debian.org/file/diff"),
+        ],
+    )
+
+    assert not success
+    assert "format 1.0" in msg
