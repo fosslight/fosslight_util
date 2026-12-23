@@ -331,55 +331,50 @@ def debian_snapshot_source_archives(
     version = (version or "").strip()
     if not source_pkg or not version:
         return []
-    candidates = [version]
-    if ":" in version:
-        candidates.append(version.split(":", 1)[1])
-    for candidate in candidates:
-        url = (
-            "https://snapshot.debian.org/mr/package/"
-            f"{quote(source_pkg, safe='')}/{quote(candidate, safe='')}/srcfiles?fileinfo=1"
-        )
-        try:
-            response = requests.get(url, timeout=timeout)
-        except Exception as e:
-            logger.info(f"Failed to query Debian snapshot {url}: {e}")
-            continue
-        if response.status_code != 200:
-            continue
-        try:
-            payload = response.json()
-        except ValueError:
-            continue
-        archives = []
-        seen = set()
-        for file_hash, entries in (payload.get("fileinfo") or {}).items():
-            debian_names = []
-            other_names = []
-            for entry in entries or []:
-                entry_name = (entry.get("name") or "").strip()
-                if not entry_name:
-                    continue
-                if entry.get("archive_name") == "debian":
-                    debian_names.append(entry_name)
-                else:
-                    other_names.append(entry_name)
-            name = _best_debian_snapshot_name(
-                debian_names or other_names, candidate, source_pkg
-            )
-            low = name.lower()
-            if (
-                not name
-                or name in seen
-                or low.endswith(".asc")
-                or low.endswith(".dsc")
-                or not low.endswith(_DEBIAN_SOURCE_ARCHIVE_SUFFIXES)
-            ):
+    # Query the requested version as-is. Epoch is stripped only for filename matching.
+    url = (
+        "https://snapshot.debian.org/mr/package/"
+        f"{quote(source_pkg, safe='')}/{quote(version, safe='')}/srcfiles?fileinfo=1"
+    )
+    try:
+        response = requests.get(url, timeout=timeout)
+    except Exception as e:
+        logger.info(f"Failed to query Debian snapshot {url}: {e}")
+        return []
+    if response.status_code != 200:
+        return []
+    try:
+        payload = response.json()
+    except ValueError:
+        return []
+    archives = []
+    seen = set()
+    for file_hash, entries in (payload.get("fileinfo") or {}).items():
+        debian_names = []
+        other_names = []
+        for entry in entries or []:
+            entry_name = (entry.get("name") or "").strip()
+            if not entry_name:
                 continue
-            seen.add(name)
-            archives.append((name, f"https://snapshot.debian.org/file/{file_hash}"))
-        if archives:
-            return archives
-    return []
+            if entry.get("archive_name") == "debian":
+                debian_names.append(entry_name)
+            else:
+                other_names.append(entry_name)
+        name = _best_debian_snapshot_name(
+            debian_names or other_names, version, source_pkg
+        )
+        low = name.lower()
+        if (
+            not name
+            or name in seen
+            or low.endswith(".asc")
+            or low.endswith(".dsc")
+            or not low.endswith(_DEBIAN_SOURCE_ARCHIVE_SUFFIXES)
+        ):
+            continue
+        seen.add(name)
+        archives.append((name, f"https://snapshot.debian.org/file/{file_hash}"))
+    return archives
 
 
 def _fetch_packagist_packages(package_name: str) -> list:

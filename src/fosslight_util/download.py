@@ -666,6 +666,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             branch = ''.join(src_info.get("branch", "")).split('=')[-1]
             is_rubygems = src_info.get("rubygems", False)
             debian_snapshot_handled = False
+            debian_exact_clone = False
             tracker_source, tracker_git = resolve_debian_tracker(
                 link, timeout=_download_request_timeout(10)
             )
@@ -684,6 +685,8 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                         checkout_text, tracker_git, exact_git_ref,
                     )
                     link = tracker_git
+                    checkout_to = exact_git_ref
+                    debian_exact_clone = True
                 elif checkout_text:
                     snapshot_archives = debian_snapshot_source_archives(
                         tracker_source, checkout_text,
@@ -974,6 +977,7 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
                     success_git, msg, oss_name, oss_version, clarified_from_git = download_git_clone(
                         attempt_link, target_dir, attempt_checkout, tag, branch,
                         ssh_key, id, git_token, called_cli, size_limit_gb=size_limit_gb,
+                        allow_default_branch_fallback=not debian_exact_clone,
                         root_only=root_only)
                     link = change_ssh_link_to_https(attempt_link)
                     if success_git:
@@ -1455,8 +1459,12 @@ def _match_boundary_suffix_ref(base: str, ref_set: set) -> Optional[str]:
 
 
 def _hint_has_full_debian_or_build_version(base: str) -> bool:
-    """True when the hint keeps a revision, epoch, or build suffix."""
-    return any(marker in (base or "") for marker in ("-", "+", ":"))
+    """True when the hint looks like a Debian version with revision, epoch, or build suffix."""
+    text = (base or "").strip()
+    if not text or not any(marker in text for marker in ("-", "+", ":")):
+        return False
+    version = text.split(":", 1)[1] if ":" in text else text
+    return bool(version) and version[0].isdigit()
 
 
 def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], Optional[str]]:
@@ -2785,10 +2793,40 @@ def _fix_extracted_permissions(path: str) -> None:
                 pass
 
 
+def _tar_member_within_dest(member, dest: str) -> bool:
+    """Return False when a tar member or its link target escapes ``dest``."""
+    target = os.path.abspath(os.path.join(dest, member.name))
+    if target != dest and not target.startswith(dest + os.sep):
+        return False
+    if member.issym() or member.islnk():
+        link_name = member.linkname or ""
+        if os.path.isabs(link_name):
+            resolved = os.path.abspath(link_name)
+        elif member.islnk():
+            # Hard-link targets are archive paths, not relative to the member directory.
+            resolved = os.path.abspath(os.path.join(dest, link_name))
+        else:
+            resolved = os.path.abspath(os.path.join(os.path.dirname(target), link_name))
+        if resolved != dest and not resolved.startswith(dest + os.sep):
+            return False
+    return True
+
+
+def _safe_tar_members(tf, extract_path: str):
+    """Return archive members that stay inside ``extract_path``."""
+    dest = os.path.abspath(extract_path)
+    members = []
+    for member in tf.getmembers():
+        if not _tar_member_within_dest(member, dest):
+            raise ValueError(f"Tar member escapes destination: {member.name}")
+        members.append(member)
+    return members
+
+
 def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
     try:
         with contextlib.closing(tarfile.open(fname, open_mode)) as tf:
-            tf.extractall(path=extract_path)
+            tf.extractall(path=extract_path, members=_safe_tar_members(tf, extract_path))
     except PermissionError as perm_err:
         logger.warning(
             f"Permission error while extracting '{fname}': {perm_err}. "
@@ -2796,7 +2834,7 @@ def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
         )
         _fix_extracted_permissions(extract_path)
         with contextlib.closing(tarfile.open(fname, open_mode)) as tf:
-            members = tf.getmembers()
+            members = _safe_tar_members(tf, extract_path)
             for m in members:
                 if m.isdir():
                     m.mode = m.mode | 0o755

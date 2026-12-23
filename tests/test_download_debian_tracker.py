@@ -6,9 +6,12 @@ import io
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from fosslight_util import _get_downloadable_url as downloadable_url
 from fosslight_util.download import (
     _pick_debian_snapshot_archives,
+    _tar_extractall_safe,
     _try_resolve_checkout_base,
     download_debian_snapshot_source,
 )
@@ -238,3 +241,49 @@ def test_snapshot_format_10_is_not_reported_as_success(tmp_path):
 
     assert not success
     assert "format 1.0" in msg
+
+
+def test_snapshot_lookup_keeps_requested_epoch(monkeypatch):
+    requested = []
+
+    def fake_get(url, timeout=10):
+        requested.append(url)
+        if "999%3A2.10-3" in url:
+            return _FakeResponse(status_code=404)
+        return _FakeResponse(
+            payload={
+                "fileinfo": {
+                    "orig": [{"name": "hello_2.10.orig.tar.gz", "archive_name": "debian"}],
+                }
+            }
+        )
+
+    monkeypatch.setattr(downloadable_url.requests, "get", fake_get)
+
+    archives = downloadable_url.debian_snapshot_source_archives("hello", "999:2.10-3")
+
+    assert archives == []
+    assert requested == [
+        "https://snapshot.debian.org/mr/package/hello/999%3A2.10-3/srcfiles?fileinfo=1"
+    ]
+
+
+def test_checkout_keeps_period_suffix_for_non_debian_hint():
+    ref, _clar = _try_resolve_checkout_base(
+        "stable-202002", {"release.stable-202002", "main"}
+    )
+
+    assert ref == "release.stable-202002"
+
+
+def test_tar_extract_rejects_parent_path(tmp_path):
+    archive = tmp_path / "evil.tar.gz"
+    extract_dir = tmp_path / "out"
+    extract_dir.mkdir()
+    _write_tar_gz(archive, [("../escaped.txt", "nope\n")])
+
+    with pytest.raises(ValueError, match="escapes destination"):
+        _tar_extractall_safe(str(archive), "r:gz", str(extract_dir))
+
+    assert not (tmp_path / "escaped.txt").exists()
+    assert list(extract_dir.iterdir()) == []
