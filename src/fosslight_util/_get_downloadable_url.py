@@ -258,6 +258,88 @@ def _resolve_debian_search_to_source_tarball(
     return "", ""
 
 
+_DEBIAN_TRACKER_PKG_RE = re.compile(
+    r"^https?://tracker\.debian\.org/pkg/([^/?#]+)/?$",
+    re.IGNORECASE,
+)
+_DEBIAN_SOURCE_ARCHIVE_SUFFIXES = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar")
+
+
+def resolve_debian_tracker(link: str) -> tuple[str, str]:
+    """Return ``(source_package, git_url)`` for a tracker.debian.org package URL."""
+    matched = _DEBIAN_TRACKER_PKG_RE.match((link or "").strip())
+    if not matched:
+        return "", ""
+    try:
+        response = requests.get(link, timeout=_HTTP_TIMEOUT, allow_redirects=True)
+        if response.status_code != 200:
+            return "", ""
+        final_url = (response.url or link).split("#", 1)[0].split("?", 1)[0]
+        final_match = _DEBIAN_TRACKER_PKG_RE.match(final_url.rstrip("/"))
+        source_pkg = unquote((final_match or matched).group(1))
+        soup = BeautifulSoup(response.text, "html.parser")
+        git_url = ""
+        vcs = soup.find("link", rel="vcs-git") or soup.find("a", rel="vcs-git")
+        if vcs and vcs.get("href"):
+            git_url = vcs.get("href").strip()
+        return source_pkg, git_url
+    except Exception as e:
+        logger.info(f"Failed to resolve Debian tracker URL {link}: {e}")
+        return "", ""
+
+
+def debian_snapshot_source_archives(source_pkg: str, version: str) -> list[tuple[str, str]]:
+    """Return ``(filename, file_url)`` source archives for an exact snapshot version."""
+    source_pkg = (source_pkg or "").strip()
+    version = (version or "").strip()
+    if not source_pkg or not version:
+        return []
+    candidates = [version]
+    if ":" in version:
+        candidates.append(version.split(":", 1)[1])
+    for candidate in candidates:
+        url = (
+            "https://snapshot.debian.org/mr/package/"
+            f"{quote(source_pkg, safe='')}/{quote(candidate, safe='')}/srcfiles?fileinfo=1"
+        )
+        try:
+            response = requests.get(url, timeout=_HTTP_TIMEOUT)
+        except Exception as e:
+            logger.info(f"Failed to query Debian snapshot {url}: {e}")
+            continue
+        if response.status_code != 200:
+            continue
+        try:
+            payload = response.json()
+        except ValueError:
+            continue
+        archives = []
+        seen = set()
+        for file_hash, entries in (payload.get("fileinfo") or {}).items():
+            name = ""
+            for entry in entries or []:
+                entry_name = (entry.get("name") or "").strip()
+                if not entry_name:
+                    continue
+                name = entry_name
+                if entry.get("archive_name") == "debian":
+                    break
+            low = name.lower()
+            if (
+                not name
+                or name in seen
+                or low.endswith(".asc")
+                or low.endswith(".dsc")
+                or not low.endswith(_DEBIAN_SOURCE_ARCHIVE_SUFFIXES)
+            ):
+                continue
+            seen.add(name)
+            archives.append((name, f"https://snapshot.debian.org/file/{file_hash}"))
+        if archives:
+            return archives
+    return []
+
+
 def _fetch_packagist_packages(package_name: str) -> list:
     """Return package version entries from Packagist Composer v2 metadata API."""
     try:

@@ -17,8 +17,10 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from fosslight_util._get_downloadable_url import (
+    debian_snapshot_source_archives,
     download_version_attempts,
     get_downloadable_url,
+    resolve_debian_tracker,
     resolve_nuget_source,
 )
 from fosslight_util.help import print_help_msg_download
@@ -663,10 +665,49 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
             tag = ''.join(src_info.get("tag",  "")).split('=')[-1]
             branch = ''.join(src_info.get("branch", "")).split('=')[-1]
             is_rubygems = src_info.get("rubygems", False)
+            debian_snapshot_handled = False
+            tracker_source, tracker_git = resolve_debian_tracker(link)
+            if tracker_source:
+                checkout_text = (checkout_to or "").strip()
+                exact_git_ref = (
+                    _debian_exact_checkout_ref(tracker_git, checkout_text)
+                    if tracker_git and checkout_text else ""
+                )
+                if exact_git_ref:
+                    logger.info(
+                        "Debian tracker exact version %s -> %s (%s)",
+                        checkout_text, tracker_git, exact_git_ref,
+                    )
+                    link = tracker_git
+                elif checkout_text and debian_snapshot_source_archives(
+                    tracker_source, checkout_text
+                ):
+                    logger.info(
+                        "Debian tracker exact snapshot version %s %s",
+                        tracker_source, checkout_text,
+                    )
+                    (
+                        success, msg, downloaded_link
+                    ) = download_debian_snapshot_source(
+                        tracker_source, checkout_text, target_dir,
+                        size_limit_gb=size_limit_gb,
+                    )
+                    debian_snapshot_handled = True
+                    if success:
+                        oss_name = tracker_source
+                        oss_version = checkout_text
+                        msg = ""
+                elif tracker_git:
+                    logger.info(
+                        "Debian tracker git repository: %s", tracker_git
+                    )
+                    link = tracker_git
             attempts = download_version_attempts(link, checkout_to)
 
             gitiles = parse_chromium_gitiles_path(link.split(";", 1)[0])
-            if gitiles and not is_rubygems:
+            if debian_snapshot_handled:
+                pass
+            elif gitiles and not is_rubygems:
                 repo_url, archive_url, checkout_ref, _ref_kind = gitiles
                 existing_entries = _download_dir_entries(target_dir)
                 archive_ok = False
@@ -963,7 +1004,13 @@ def cli_download_and_extract(link: str, target_dir: str, log_dir: str, checkout_
         elif msg:
             if is_rubygems:
                 msg = f'gem download: {success}'
-            elif not msg.startswith("NuGet ") and not msg.startswith("Version "):
+            elif (
+                not msg.startswith("NuGet ")
+                and not msg.startswith("Version ")
+                and not msg.startswith("Debian snapshot")
+                and not msg.startswith("Download failed:")
+                and not msg.startswith("Failed to extract")
+            ):
                 msg = f'git fail: {msg}'
                 if msg_wget:
                     msg = f'{msg}, wget fail: {msg_wget}'
@@ -1352,16 +1399,8 @@ def _try_semver_checkout(base: str, ref_set: set) -> Tuple[bool, str, str]:
     return False, "", ""
 
 
-def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], Optional[str]]:
-    """Match one base against ref_set. Returns (ref, clarified); use (None, None) to try next hint."""
-    hit = _match_exact_or_v_prefix_ref(base, ref_set)
-    if hit is not None:
-        return hit, clarified_version_from_oss_version(hit)
-
-    resolved, ref, clar = _try_semver_checkout(base, ref_set)
-    if resolved:
-        return ref, clar
-
+def _match_boundary_suffix_ref(base: str, ref_set: set) -> Optional[str]:
+    """Return the shortest ref that ends with ``base`` at a separator boundary."""
     # Fallback: find refs that end with the input version (case-insensitive),
     # but only when the match starts at a separator boundary (-, _, /, ., @)
     # or covers the entire ref. This prevents "2" from matching "3.02".
@@ -1377,13 +1416,164 @@ def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], 
         prefix_len = len(r_lower) - len(base_lower)
         if prefix_len == 0 or r_lower[prefix_len - 1] in _BOUNDARY_CHARS:
             containing_refs.append(r)
-    if containing_refs:
-        # Prefer the shortest ref (most specific match)
-        best = min(containing_refs, key=lambda x: (len(x), x.lower()))
-        logger.info(f"Partial match: '{base}' found in ref '{best}'")
-        return best, clarified_version_from_oss_version(best)
+    if not containing_refs:
+        return None
+    # Prefer the shortest ref (most specific match)
+    best = min(containing_refs, key=lambda x: (len(x), x.lower()))
+    logger.info(f"Partial match: '{base}' found in ref '{best}'")
+    return best
+
+
+def _hint_has_full_debian_or_build_version(base: str) -> bool:
+    """True when the hint keeps a revision, epoch, or build suffix."""
+    return any(marker in (base or "") for marker in ("-", "+", ":"))
+
+
+def _try_resolve_checkout_base(base: str, ref_set: set) -> Tuple[Optional[str], Optional[str]]:
+    """Match one base against ref_set. Returns (ref, clarified); use (None, None) to try next hint."""
+    hit = _match_exact_or_v_prefix_ref(base, ref_set)
+    if hit is not None:
+        return hit, clarified_version_from_oss_version(hit)
+
+    # Keep the full Debian revision. SemVer would otherwise collapse
+    # 3.5.8-5+deb9u3 to patch 3.5.8 and pick a shorter ref such as 3.5.8.orig.
+    if _hint_has_full_debian_or_build_version(base):
+        suffix_hit = _match_boundary_suffix_ref(base, ref_set)
+        if suffix_hit is not None:
+            return suffix_hit, clarified_version_from_oss_version(suffix_hit)
+
+    resolved, ref, clar = _try_semver_checkout(base, ref_set)
+    if resolved:
+        return ref, clar
+
+    suffix_hit = _match_boundary_suffix_ref(base, ref_set)
+    if suffix_hit is not None:
+        return suffix_hit, clarified_version_from_oss_version(suffix_hit)
 
     return None, None
+
+
+def _debian_exact_checkout_ref(git_url: str, version: str) -> str:
+    """Return a git ref for the exact Debian version, or ''."""
+    version = (version or "").strip()
+    if not git_url or not version:
+        return ""
+    ref_dict = get_remote_refs(git_url)
+    ref_set = {
+        ref for ref in (ref_dict.get("tags", []) + ref_dict.get("branches", []))
+        if ref and not ref.endswith("^{}")
+    }
+    hit = _match_exact_or_v_prefix_ref(version, ref_set)
+    if hit:
+        return hit
+    return _match_boundary_suffix_ref(version, ref_set) or ""
+
+
+def _pick_debian_snapshot_archives(
+    archives: List[Tuple[str, str]], version: str
+) -> List[Tuple[str, str]]:
+    """Prefer the exact Debian revision archives over a shared .orig tarball."""
+    versions = [(version or "").strip().lower()]
+    if versions[0] and ":" in versions[0]:
+        versions.append(versions[0].split(":", 1)[1])
+    orig, debian, other = [], [], []
+    for name, url in archives:
+        low = name.lower()
+        if ".orig.tar" in low:
+            orig.append((name, url))
+        elif ".debian.tar" in low:
+            debian.append((name, url))
+        else:
+            other.append((name, url))
+
+    def _contains_version(items):
+        return [
+            item for item in items
+            if any(token and token in item[0].lower() for token in versions)
+        ]
+
+    debian_exact = _contains_version(debian)
+    other_exact = _contains_version(other)
+    if debian_exact and orig:
+        return orig[:1] + debian_exact[:1]
+    if other_exact:
+        return other_exact[:1]
+    if debian_exact:
+        return debian_exact[:1]
+    if orig:
+        return orig[:1]
+    return archives[:1]
+
+
+def _single_extracted_subdir(target_dir: str) -> str:
+    """Return the only extracted directory in ``target_dir``, if there is one."""
+    try:
+        children = [
+            path for path in Path(target_dir).iterdir()
+            if path.is_dir() and not path.is_symlink()
+        ]
+    except OSError:
+        return ""
+    if len(children) == 1:
+        return str(children[0])
+    return ""
+
+
+def download_debian_snapshot_source(
+    source_pkg: str,
+    version: str,
+    target_dir: str,
+    size_limit_gb: Optional[float] = None,
+) -> Tuple[bool, str, str]:
+    """Download and extract the exact Debian snapshot source for ``version``.
+
+    Returns ``(success, message, resolved_link)``.
+    """
+    archives = _pick_debian_snapshot_archives(
+        debian_snapshot_source_archives(source_pkg, version), version
+    )
+    if not archives:
+        return False, f"Debian snapshot version not found: {source_pkg} {version}", ""
+
+    Path(target_dir).mkdir(parents=True, exist_ok=True)
+    resolved_link = (
+        "https://snapshot.debian.org/package/"
+        f"{urllib.parse.quote(source_pkg)}/{urllib.parse.quote(version, safe='')}/"
+    )
+    downloaded = []
+    try:
+        for name, url in archives:
+            logger.info(f"Debian snapshot download: {name}")
+            local_path, _final_url = download_file(
+                url, target_dir, size_limit_gb=size_limit_gb
+            )
+            if not local_path:
+                return False, f"Download failed: {url}", ""
+            named_path = os.path.join(target_dir, name)
+            if os.path.abspath(local_path) != os.path.abspath(named_path):
+                os.replace(local_path, named_path)
+            downloaded.append(named_path)
+
+        orig_files = [path for path in downloaded if ".orig.tar" in os.path.basename(path).lower()]
+        debian_files = [
+            path for path in downloaded if ".debian.tar" in os.path.basename(path).lower()
+        ]
+        other_files = [
+            path for path in downloaded
+            if path not in orig_files and path not in debian_files
+        ]
+        for archive in orig_files or other_files:
+            if not extract_compressed_file(archive, target_dir, True, True):
+                return False, f"Failed to extract downloaded file: {archive}", ""
+        extract_into = _single_extracted_subdir(target_dir) or target_dir
+        for archive in debian_files:
+            if not extract_compressed_file(archive, extract_into, True, True):
+                return False, f"Failed to extract downloaded file: {archive}", ""
+    except (SizeLimitExceeded, TimeOutException):
+        raise
+    except Exception as error:
+        return False, str(error), ""
+    return True, "", resolved_link
 
 
 def decide_checkout(checkout_to="", tag="", branch="", git_url=""):
