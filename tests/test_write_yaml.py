@@ -3,7 +3,9 @@
 
 import os
 
-from fosslight_util.write_yaml import write_yaml
+import pytest
+
+from fosslight_util.write_yaml import create_yaml_with_ossitem, write_yaml
 from tests import constants
 
 
@@ -18,3 +20,20 @@ def test_write_yaml(scan_item):
     # then
     assert success is True
     assert output_file in output
+
+
+@pytest.mark.parametrize("paths, expected", [
+    ([None, "src/a.c"], "src/a.c"),
+    (["src/a.c", None], "src/a.c"),
+    ([None, None], None),
+    (["src/a.c", None, "src/b.c"], ["src/a.c", "src/b.c"]),
+])
+def test_merge_source_paths(paths, expected):
+    result = {}
+    for path in paths:
+        item = {"name": "demo"}
+        if path is not None:
+            item["source path"] = path
+        create_yaml_with_ossitem(item, result)
+
+    assert result == {"demo": [{} if expected is None else {"source path": expected}]}
