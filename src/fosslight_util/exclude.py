@@ -55,13 +55,13 @@ def excluding_files(patterns: List[str], path_to_scan: str) -> List[str]:
             matched = False
 
             for pat in directory_patterns + normalized_patterns:
-                # Match directory name
-                if fnmatch.fnmatch(dir_name, pat):
+                # A literal directory name can also be a glob, e.g. a[1].
+                if dir_name == pat or fnmatch.fnmatch(dir_name, pat):
                     matched = True
 
                 # Match the full relative path
                 if not matched:
-                    if fnmatch.fnmatch(dir_path, pat) or fnmatch.fnmatch(dir_path, pat + "/*"):
+                    if dir_path == pat or fnmatch.fnmatch(dir_path, pat) or fnmatch.fnmatch(dir_path, pat + "/*"):
                         matched = True
 
                 # If matched, exclude all files under this directory and stop checking patterns
