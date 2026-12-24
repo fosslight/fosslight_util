@@ -5,7 +5,7 @@
 
 import pytest
 
-from fosslight_util.exclude import get_excluded_paths
+from fosslight_util.exclude import excluding_files, get_excluded_paths
 
 
 @pytest.fixture
@@ -73,3 +73,13 @@ def test_literal_directory_name_with_glob_characters(tmp_path):
 
     assert paths == ["a[1]"]
     assert files == ["a[1]/x.c"]
+
+
+@pytest.mark.parametrize("pattern", ["a[1]", "a[1]/", "pkg/a[1]/", "pkg/a[1]/*"])
+def test_excluding_files_keeps_literal_and_glob_directory_matches(tmp_path, pattern):
+    for name in ("a[1]", "a1", "a2"):
+        path = tmp_path / "pkg" / name / "x.c"
+        path.parent.mkdir(parents=True)
+        path.touch()
+
+    assert excluding_files([pattern], str(tmp_path)) == ["pkg/a1/x.c", "pkg/a[1]/x.c"]
