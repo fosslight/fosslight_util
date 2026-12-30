@@ -169,18 +169,28 @@ def _can_merge_folder(scan_items: list) -> bool:
 
 
 def _get_merged_comments(scan_items: list) -> str:
-    comments = []
+    prefix = "Detected: "
+    comments = {}
+    detected = {}
     for item in scan_items:
-        val = item.comment
-        if val:
-            parts = [p.strip() for p in val.split(COMMENT_DELIMITER) if p.strip()]
-            for p in parts:
-                if p not in comments:
-                    comments.append(p)
-    if not comments:
-        return ""
+        for part in (item.comment or "").split(COMMENT_DELIMITER):
+            part = part.strip()
+            if not part:
+                continue
+            if part.startswith(prefix):
+                # Keep the first detection's position and preserve AND/OR expressions.
+                for expression in part[len(prefix):].split(","):
+                    expression = expression.strip()
+                    if expression:
+                        detected[expression] = None
+                if detected:
+                    comments.setdefault(prefix, "")
+            else:
+                comments[part] = part
 
-    return COMMENT_DELIMITER.join(comments)
+    if detected:
+        comments[prefix] = prefix + ", ".join(detected)
+    return COMMENT_DELIMITER.join(comments.values())
 
 
 def _create_merged_item(scan_items: list, merge_path: str):
