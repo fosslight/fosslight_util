@@ -80,9 +80,14 @@ def create_yaml_with_ossitem(item, yaml_dict):
            oss_info.get('homepage', '') == item.get('homepage', '') and \
            oss_info.get('download location', '') == item.get('download location', '') and \
            oss_info.get('exclude', False) == item.get('exclude', False):
-            if isinstance(oss_info.get('source path', []), str):
-                oss_info['source path'] = [oss_info.get('source path', '')]
-            oss_info.get('source path', []).append(item.get('source path', ''))
+            source_path = item.get('source path')
+            if source_path:
+                if 'source path' not in oss_info:
+                    oss_info['source path'] = source_path
+                else:
+                    if isinstance(oss_info['source path'], str):
+                        oss_info['source path'] = [oss_info['source path']]
+                    oss_info['source path'].append(source_path)
             oss_info.pop('comment', None)
             merged = True
             break
