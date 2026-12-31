@@ -2325,7 +2325,7 @@ def extract_rpm_payload(source_file: str, dest_path: str) -> bool:
         try:
             try:
                 r2 = subprocess.run(
-                    [cpio, "-idmv"],
+                    [cpio, "-idmv", "--no-absolute-filenames"],
                     stdin=p1.stdout,
                     cwd=dest_path,
                     capture_output=True,
@@ -2357,7 +2357,7 @@ def extract_rpm_payload(source_file: str, dest_path: str) -> bool:
         if r2.returncode != 0:
             logger.error("cpio failed (rc=%s): %s", r2.returncode, r2.stderr)
             return False
-        return True
+        return _extracted_links_stay_inside(dest_path)
 
     for cmd0, args in (
         ("bsdtar", ["bsdtar", "-xf", abs_src, "-C", dest_path]),
@@ -2413,10 +2413,65 @@ def _fix_extracted_permissions(path: str) -> None:
                 pass
 
 
+def _path_is_within(base: str, path: str) -> bool:
+    try:
+        return os.path.commonpath([base, path]) == base
+    except ValueError:
+        return False
+
+
+def _extracted_links_stay_inside(dest_path: str) -> bool:
+    dest = os.path.realpath(dest_path)
+    for root, dirs, files in os.walk(dest_path, followlinks=False):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            if os.path.islink(path) and not _path_is_within(dest, os.path.realpath(path)):
+                logger.error("Refusing extracted link outside destination: %s", path)
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                return False
+    return True
+
+
+def _tar_extractall(tf: tarfile.TarFile, extract_path: str, members=None) -> None:
+    # filter='data' landed in 3.12 and 3.10/3.11 security backports.
+    if hasattr(tarfile, "data_filter"):
+        kwargs = {"path": extract_path, "filter": "data"}
+        if members is not None:
+            kwargs["members"] = members
+        tf.extractall(**kwargs)
+        return
+    # ponytail: live per-member check when this interpreter has no data_filter
+    dest = os.path.realpath(extract_path)
+    for member in (members if members is not None else tf.getmembers()):
+        target = os.path.realpath(os.path.join(extract_path, member.name))
+        if not _path_is_within(dest, target):
+            raise tarfile.ExtractError(f"tar member outside destination: {member.name}")
+        if member.issym() or member.islnk():
+            link = member.linkname or ""
+            if os.path.isabs(link):
+                resolved = os.path.realpath(link)
+            elif member.issym():
+                resolved = os.path.realpath(
+                    os.path.join(os.path.dirname(os.path.join(extract_path, member.name)), link)
+                )
+            else:
+                resolved = os.path.realpath(os.path.join(extract_path, link))
+            if not _path_is_within(dest, resolved):
+                raise tarfile.ExtractError(
+                    f"tar link outside destination: {member.name} -> {link}"
+                )
+        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+            raise tarfile.ExtractError(f"unsupported tar member: {member.name}")
+        tf.extract(member, path=extract_path)
+
+
 def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
     try:
         with contextlib.closing(tarfile.open(fname, open_mode)) as tf:
-            tf.extractall(path=extract_path)
+            _tar_extractall(tf, extract_path)
     except PermissionError as perm_err:
         logger.warning(
             f"Permission error while extracting '{fname}': {perm_err}. "
@@ -2430,7 +2485,7 @@ def _tar_extractall_safe(fname: str, open_mode: str, extract_path: str) -> None:
                     m.mode = m.mode | 0o755
                 elif m.isfile():
                     m.mode = m.mode | 0o644
-            tf.extractall(path=extract_path, members=members)
+            _tar_extractall(tf, extract_path, members=members)
     else:
         # extractall() may restore 0o000/0o666 modes from the archive.
         _fix_extracted_permissions(extract_path)
@@ -2490,8 +2545,7 @@ def extract_compressed_file(fname, extract_path, remove_after_extract=True, comp
             elif fname.endswith(".whl"):
                 unzip(fname, extract_path)
             elif fname.endswith(".crate"):
-                with contextlib.closing(tarfile.open(fname, "r:gz")) as t:
-                    t.extractall(path=extract_path)
+                _tar_extractall_safe(fname, "r:gz", extract_path)
             elif fname.lower().endswith(".src.rpm"):
                 if not extract_rpm_payload(fname, extract_path):
                     success = False
