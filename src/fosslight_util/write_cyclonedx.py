@@ -145,7 +145,7 @@ def write_cyclonedx(output_file_without_ext, output_extension, scan_item, scanne
         bom.metadata.component = root_component = Component(name=root_name,
                                                             type=ComponentType.APPLICATION,
                                                             bom_ref=str(comp_id))
-        relation_tree = {}
+        pending_dependencies = []
 
         output_dir = os.path.dirname(output_file_without_ext)
         Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -211,24 +211,20 @@ def write_cyclonedx(output_file_without_ext, output_extension, scan_item, scanne
                                             comp_id -= 1
                             else:
                                 bom.register_dependency(root_component, [comp])
-                            if len(file_item.depends_on) > 0:
-                                purl = file_item.purl
-                                relation_tree[purl] = []
-                                relation_tree[purl].extend(file_item.depends_on)
+                            if file_item.depends_on and not root_package:
+                                pending_dependencies.append((comp, file_item.depends_on))
 
                         if not root_package:
                             bom.components.add(comp)
 
             if len(bom.components) > 0:
-                for comp_purl in relation_tree:
-                    comp = bom.get_component_by_purl(_parse_dependency_purl(comp_purl))
-                    if comp:
-                        dep_comp_list = []
-                        for dep_comp_purl in relation_tree[comp_purl]:
-                            dep_comp = bom.get_component_by_purl(_parse_dependency_purl(dep_comp_purl))
-                            if dep_comp:
-                                dep_comp_list.append(dep_comp)
-                        bom.register_dependency(comp, dep_comp_list)
+                for comp, dep_purls in pending_dependencies:
+                    dep_comp_list = []
+                    for dep_comp_purl in dep_purls:
+                        dep_comp = bom.get_component_by_purl(_parse_dependency_purl(dep_comp_purl))
+                        if dep_comp:
+                            dep_comp_list.append(dep_comp)
+                    bom.register_dependency(comp, dep_comp_list)
 
         except Exception as e:
             success = False

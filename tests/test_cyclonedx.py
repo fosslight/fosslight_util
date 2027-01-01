@@ -410,3 +410,28 @@ def test_spdx_import_failure_is_reported(monkeypatch, tmp_path, scan_item):
 
     assert success is False
     assert "spdx-tools is unavailable" in err_msg
+
+
+@pytest.mark.parametrize('extension', ['.json', '.xml'])
+def test_repeated_parent_purl(tmp_path, extension):
+    scan = ScannerItem(FOSSLIGHT_DEPENDENCY)
+    scan.set_cover_pathinfo(str(tmp_path), [])
+    for name in ['bar', 'baz']:
+        path = f'{name}/requirements.txt'
+        for package in ['foo', name]:
+            item = FileItem(path)
+            item.purl = f'pkg:pypi/{package}@1'
+            item.depends_on = [f'pkg:pypi/{name}@1'] if package == 'foo' else []
+            oss = OssItem(package, '1', 'MIT')
+            oss.comment = 'direct' if package == 'foo' else 'transitive'
+            item.oss_items.append(oss)
+            scan.append_file_items([item])
+    ok, error, result = write_cyclonedx(str(tmp_path / 'bom'), extension, scan)
+    assert ok, error
+    components, dependencies = _get_bom_components_and_dependencies(result, extension)
+    names = {c['bom-ref']: c['name'] for c in components}
+    parents = {ref for ref, name in names.items() if name == 'foo'}
+    assert len(parents) == 2
+    children = {d['ref']: [names[child] for child in d.get('dependsOn', [])]
+                for d in dependencies if d['ref'] in parents}
+    assert sorted(children.values()) == [['bar'], ['baz']]
